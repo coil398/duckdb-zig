@@ -184,7 +184,8 @@ pub const Vector = struct {
         if (self.typeId() != .varchar) return error.TypeMismatch;
         if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
         if (maybe_bytes) |bytes| {
-            c.duckdb_vector_assign_string_element_len(
+            try validateUtf8(bytes);
+            c.duckdb_unsafe_vector_assign_string_element_len(
                 self.raw,
                 row,
                 c_internal.emptySafePtr(bytes),
@@ -199,8 +200,11 @@ pub const Vector = struct {
     pub fn writeStrings(self: Vector, values: []const []const u8) Error!void {
         if (self.typeId() != .varchar) return error.TypeMismatch;
         if (values.len > DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
+        for (values) |bytes| {
+            try validateUtf8(bytes);
+        }
         for (values, 0..) |bytes, row| {
-            c.duckdb_vector_assign_string_element_len(
+            c.duckdb_unsafe_vector_assign_string_element_len(
                 self.raw,
                 row,
                 c_internal.emptySafePtr(bytes),
@@ -215,10 +219,15 @@ pub const Vector = struct {
     pub fn writeOptionalStrings(self: Vector, values: []const ?[]const u8) Error!void {
         if (self.typeId() != .varchar) return error.TypeMismatch;
         if (values.len > DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
+        for (values) |maybe_bytes| {
+            if (maybe_bytes) |bytes| {
+                try validateUtf8(bytes);
+            }
+        }
         var mask: ?ValidityMask = if (self.rawValidity()) |words| .{ .words = words } else null;
         for (values, 0..) |maybe_bytes, row| {
             if (maybe_bytes) |bytes| {
-                c.duckdb_vector_assign_string_element_len(
+                c.duckdb_unsafe_vector_assign_string_element_len(
                     self.raw,
                     row,
                     c_internal.emptySafePtr(bytes),
@@ -311,15 +320,34 @@ pub const Vector = struct {
         };
     }
 
+    fn validateUtf8(bytes: []const u8) Error!void {
+        if (bytes.len == 0) return;
+        var err_data = c.duckdb_valid_utf8_check(c_internal.emptySafePtr(bytes), bytes.len);
+        if (err_data != null) {
+            c.duckdb_destroy_error_data(&err_data);
+            return error.InvalidArgument;
+        }
+    }
+
     fn setBytesChecked(self: Vector, expected_type: TypeId, row: usize, bytes: []const u8) Error!void {
         if (self.typeId() != expected_type) return error.TypeMismatch;
         if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        c.duckdb_vector_assign_string_element_len(
-            self.raw,
-            row,
-            c_internal.emptySafePtr(bytes),
-            bytes.len,
-        );
+        if (expected_type == .varchar) {
+            try validateUtf8(bytes);
+            c.duckdb_unsafe_vector_assign_string_element_len(
+                self.raw,
+                row,
+                c_internal.emptySafePtr(bytes),
+                bytes.len,
+            );
+        } else {
+            c.duckdb_vector_assign_string_element_len(
+                self.raw,
+                row,
+                c_internal.emptySafePtr(bytes),
+                bytes.len,
+            );
+        }
         self.setValid(row);
     }
 
@@ -362,10 +390,9 @@ pub const DataChunk = struct {
         }
 
         for (type_ids, 0..) |tid, i| {
-            if (tid == .invalid) return error.InvalidArgument;
-            const lt = c.duckdb_create_logical_type(tid.toRaw());
-            if (lt == null) return error.OutOfMemory;
-            raw_types[i] = lt;
+            if (tid == .any) return error.InvalidArgument;
+            const lt = try LogicalType.init(tid);
+            raw_types[i] = lt.raw.?;
             created += 1;
         }
 
@@ -381,8 +408,9 @@ pub const DataChunk = struct {
         defer gpa.free(raw_types);
 
         for (logical_types, 0..) |lt, i| {
-            const ptr = lt.raw orelse return error.InvalidArgument;
-            raw_types[i] = ptr;
+            const tid = lt.typeId();
+            if (tid == .invalid or tid == .any) return error.InvalidArgument;
+            raw_types[i] = lt.raw.?;
         }
 
         const raw_chunk = c.duckdb_create_data_chunk(raw_types.ptr, raw_types.len);
@@ -717,10 +745,102 @@ test "Vector bool getScalar safely handles 0xFF in NULL slot and non-zero valid 
     try std.testing.expectEqual(@as(?bool, false), try vec.getScalar(bool, 2));
 }
 
+test "Vector VARCHAR rejects invalid UTF-8 atomically without UAF and BLOB allows raw bytes" {
+    const invalid_bytes = "\xff\xfe";
+    const truncated_mb = "\xe3\x81";
+    const heap_str = "0123456789abcdef_heap_string";
+    const raw_blob = "\xff\xfe\x00\x80";
+
+    var chunk = try DataChunk.initTypes(std.testing.allocator, &.{ .varchar, .blob });
+    defer chunk.deinit();
+
+    const v_str = try chunk.vector(0);
+    const v_blob = try chunk.vector(1);
+
+    // Fresh vector rejects invalid UTF-8 without touching validity.
+    try std.testing.expectError(error.InvalidArgument, v_str.setString(0, invalid_bytes));
+    try std.testing.expect(v_str.rawValidity() == null);
+
+    // Write >12B heap string, reset (frees StringHeap), then retry all VARCHAR write paths.
+    try v_str.setString(0, heap_str);
+    try chunk.setSize(1);
+    try std.testing.expectEqualStrings(heap_str, (try v_str.getString(0)).?);
+    chunk.reset();
+    try std.testing.expect(v_str.rawValidity() == null);
+
+    try std.testing.expectError(error.InvalidArgument, v_str.setString(0, invalid_bytes));
+    try std.testing.expectError(error.InvalidArgument, v_str.setString(0, truncated_mb));
+    try std.testing.expectError(error.InvalidArgument, v_str.setOptionalString(0, invalid_bytes));
+    try std.testing.expectError(error.InvalidArgument, v_str.setOptionalString(0, truncated_mb));
+    try std.testing.expectError(error.InvalidArgument, v_str.setValue(0, .{ .varchar = invalid_bytes }));
+    try std.testing.expectError(error.InvalidArgument, v_str.setValue(0, .{ .varchar = truncated_mb }));
+    try std.testing.expect(v_str.rawValidity() == null);
+
+    // Atomic batch checks: valid element at index 0 must not overwrite existing data on failure,
+    // and writeOptionalStrings must not allocate or mutate validity on failure.
+    try v_str.setString(0, "sentinel_value");
+    try std.testing.expectError(error.InvalidArgument, v_str.writeStrings(&.{ "overwrite", invalid_bytes }));
+    try std.testing.expectError(error.InvalidArgument, v_str.writeStrings(&.{ "overwrite", truncated_mb }));
+    try std.testing.expectEqualStrings("sentinel_value", (try v_str.getString(0)).?);
+
+    try std.testing.expect(v_str.rawValidity() == null);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        v_str.writeOptionalStrings(&.{ "overwrite", null, invalid_bytes }),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        v_str.writeOptionalStrings(&.{ "overwrite", null, truncated_mb }),
+    );
+    try std.testing.expect(v_str.rawValidity() == null);
+    try std.testing.expectEqualStrings("sentinel_value", (try v_str.getString(0)).?);
+
+    // Existing validity mask is also preserved untouched on writeOptionalStrings failure.
+    try v_str.setOptionalString(1, null);
+    try std.testing.expect(v_str.rawValidity() != null);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        v_str.writeOptionalStrings(&.{ "overwrite", "now_valid", invalid_bytes }),
+    );
+    try std.testing.expectEqualStrings("sentinel_value", (try v_str.getString(0)).?);
+    try std.testing.expect((try v_str.getString(1)) == null);
+
+    // Subsequent valid writes and reads succeed cleanly across all write paths.
+    try v_str.setString(0, "after_err");
+    try std.testing.expectEqualStrings("after_err", (try v_str.getString(0)).?);
+    try v_str.setOptionalString(1, "opt_valid");
+    try std.testing.expectEqualStrings("opt_valid", (try v_str.getString(1)).?);
+    try v_str.writeStrings(&.{ "batch_0", heap_str });
+    try std.testing.expectEqualStrings("batch_0", (try v_str.getString(0)).?);
+    try std.testing.expectEqualStrings(heap_str, (try v_str.getString(1)).?);
+    try v_str.writeOptionalStrings(&.{ "opt_0", null, "opt_2" });
+    try std.testing.expectEqualStrings("opt_0", (try v_str.getString(0)).?);
+    try std.testing.expect((try v_str.getString(1)) == null);
+    try std.testing.expectEqualStrings("opt_2", (try v_str.getString(2)).?);
+    try v_str.setValue(0, .{ .varchar = "via_value" });
+    try std.testing.expectEqualStrings("via_value", (try v_str.getString(0)).?);
+
+    // BLOB vectors continue to accept arbitrary non-UTF-8 binary bytes.
+    try v_blob.setBlob(0, raw_blob);
+    try std.testing.expectEqualSlices(u8, raw_blob, (try v_blob.getBlob(0)).?);
+    try v_blob.setValue(1, .{ .blob = raw_blob });
+    try std.testing.expectEqualSlices(u8, raw_blob, (try v_blob.getValue(1)).blob);
+}
+
 test "DataChunk and Vector error handling and idempotent deinit" {
     try std.testing.expectError(error.InvalidArgument, DataChunk.initTypes(std.testing.allocator, &.{}));
     try std.testing.expectError(error.InvalidArgument, DataChunk.initTypes(std.testing.allocator, &.{ .integer, .invalid }));
+    try std.testing.expectError(error.InvalidArgument, DataChunk.initTypes(std.testing.allocator, &.{.list}));
+    try std.testing.expectError(error.InvalidArgument, DataChunk.initTypes(std.testing.allocator, &.{ .integer, .list }));
+    try std.testing.expectError(error.InvalidArgument, DataChunk.initTypes(std.testing.allocator, &.{.any}));
     try std.testing.expectError(error.InvalidArgument, DataChunk.initLogicalTypes(std.testing.allocator, &.{}));
+
+    var lt_any = try LogicalType.init(.any);
+    defer lt_any.deinit();
+    try std.testing.expectError(
+        error.InvalidArgument,
+        DataChunk.initLogicalTypes(std.testing.allocator, &.{lt_any}),
+    );
 
     var chunk = try DataChunk.initTypes(std.testing.allocator, &.{ .integer, .varchar, .date });
     defer chunk.deinit();

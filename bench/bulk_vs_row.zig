@@ -431,6 +431,13 @@ fn writeChunkMode(
 
     if (chunk.columnCount() != total_col_count) return error.ColumnCountMismatch;
 
+    const metric_vecs = try gpa.alloc(duckdb.Vector, metric_col_count);
+    defer gpa.free(metric_vecs);
+    const metric_dsts = try gpa.alloc([]f64, metric_col_count);
+    defer gpa.free(metric_dsts);
+    const metric_masks = try gpa.alloc(?duckdb.ValidityMask, metric_col_count);
+    defer gpa.free(metric_masks);
+
     const cap = chunk.capacity();
     var offset: usize = 0;
     while (offset < dataset.rows) {
@@ -445,21 +452,15 @@ fn writeChunkMode(
         // Identity cols 1..3: VARCHAR with NULLs, empty, short/long ASCII & Japanese UTF-8
         {
             const v_entity = try chunk.vector(1);
-            for (0..batch_len) |r| {
-                try v_entity.setOptionalString(r, dataset.entity_codes[offset + r]);
-            }
+            try v_entity.writeOptionalStrings(dataset.entity_codes[offset .. offset + batch_len]);
         }
         {
             const v_short = try chunk.vector(2);
-            for (0..batch_len) |r| {
-                try v_short.setOptionalString(r, dataset.short_tags[offset + r]);
-            }
+            try v_short.writeOptionalStrings(dataset.short_tags[offset .. offset + batch_len]);
         }
         {
             const v_detail = try chunk.vector(3);
-            for (0..batch_len) |r| {
-                try v_detail.setOptionalString(r, dataset.detail_texts[offset + r]);
-            }
+            try v_detail.writeOptionalStrings(dataset.detail_texts[offset .. offset + batch_len]);
         }
         // Identity col 4: is_active (BOOLEAN with lazy ValidityMask)
         {
@@ -476,19 +477,24 @@ fn writeChunkMode(
                 }
             }
         }
-        // 693 runtime DOUBLE columns: column-major sliceMut + lazy ValidityMask
+        // 693 runtime DOUBLE columns: fetch fresh per-chunk handles, then fill row-outer
+        // so dataset.metric_values/metric_valid are read sequentially like writeRowMode.
         for (0..metric_col_count) |c| {
-            const vec = try chunk.vector(identity_col_count + c);
-            const dst = try vec.sliceMut(f64, batch_len);
-            var mask: ?duckdb.ValidityMask = null;
-            for (0..batch_len) |r| {
-                const idx = (offset + r) * metric_col_count + c;
-                if (dataset.metric_valid[idx]) {
-                    dst[r] = dataset.metric_values[idx];
+            metric_vecs[c] = try chunk.vector(identity_col_count + c);
+            metric_dsts[c] = try metric_vecs[c].sliceMut(f64, batch_len);
+            metric_masks[c] = null;
+        }
+        for (0..batch_len) |r| {
+            const base = (offset + r) * metric_col_count;
+            for (0..metric_col_count) |c| {
+                if (dataset.metric_valid[base + c]) {
+                    metric_dsts[c][r] = dataset.metric_values[base + c];
                 } else {
-                    dst[r] = 0.0;
-                    if (mask == null) mask = vec.ensureValidity();
-                    mask.?.setNull(r);
+                    metric_dsts[c][r] = 0.0;
+                    if (metric_masks[c] == null) {
+                        metric_masks[c] = metric_vecs[c].ensureValidity();
+                    }
+                    metric_masks[c].?.setNull(r);
                 }
             }
         }

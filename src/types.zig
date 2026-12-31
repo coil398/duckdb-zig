@@ -123,8 +123,12 @@ pub const LogicalType = struct {
 
     pub fn init(type_id: TypeId) Error!LogicalType {
         if (type_id == .invalid) return error.InvalidArgument;
-        const created = c.duckdb_create_logical_type(type_id.toRaw());
+        var created = c.duckdb_create_logical_type(type_id.toRaw());
         if (created == null) return error.OutOfMemory;
+        if (c.duckdb_get_type_id(created) == c.DUCKDB_TYPE_INVALID) {
+            c.duckdb_destroy_logical_type(&created);
+            return error.InvalidArgument;
+        }
         return .{ .raw = created };
     }
 
@@ -290,6 +294,18 @@ test "TypeId.fromZigType maps supported scalar types" {
 
 test "LogicalType init, typeId, and idempotent deinit" {
     try std.testing.expectError(error.InvalidArgument, LogicalType.init(.invalid));
+    const parameterized = [_]TypeId{
+        .decimal,
+        .@"enum",
+        .list,
+        .@"struct",
+        .map,
+        .array,
+        .@"union",
+    };
+    for (parameterized) |tid| {
+        try std.testing.expectError(error.InvalidArgument, LogicalType.init(tid));
+    }
 
     var lt = try LogicalType.init(.bigint);
     defer lt.deinit();
