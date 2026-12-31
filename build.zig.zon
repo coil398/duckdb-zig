@@ -1,0 +1,19 @@
+.{
+    .name = .duckdb_zig,
+    .version = "0.1.0",
+    .fingerprint = 0x8b114aa7acad4207,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .duckdb_linux_amd64 = .{
+            .url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-linux-amd64.tar.gz",
+            .hash = "N-V-__8AAHt91gX_Jc869A5qWPOemc-7hHbIXDva5zygnU_N",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}
