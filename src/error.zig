@@ -119,6 +119,24 @@ pub const ErrorType = enum(u32) {
     }
 };
 
+fn utf8SafeTruncateLen(msg: []const u8, max_len: usize) usize {
+    if (msg.len <= max_len) return msg.len;
+    if (max_len == 0) return 0;
+
+    // Inspect at most 3 trailing continuation bytes before index max_len - 1
+    // so a valid 2/3/4-byte UTF-8 sequence straddling max_len is dropped whole.
+    var lead = max_len - 1;
+    var continuations: usize = 0;
+    while (continuations < 3 and lead > 0 and (msg[lead] & 0xC0) == 0x80) {
+        lead -= 1;
+        continuations += 1;
+    }
+
+    const seq_len = std.unicode.utf8ByteSequenceLength(msg[lead]) catch return max_len;
+    if (lead + seq_len > max_len) return lead;
+    return max_len;
+}
+
 /// Inline fixed-buffer diagnostic sink passed as an optional out-parameter.
 /// Requires no allocator and never fails with OutOfMemory.
 pub const ErrorDetail = struct {
@@ -145,8 +163,10 @@ pub const ErrorDetail = struct {
         self.error_type = .invalid;
     }
 
+    /// Copies `msg` into the fixed buffer, avoiding splitting valid UTF-8 codepoints
+    /// across `buffer_capacity` (falling back to `buffer_capacity` on malformed bytes).
     pub fn set(self: *ErrorDetail, err_type: ErrorType, msg: []const u8) void {
-        const copy_len = @min(msg.len, buffer_capacity);
+        const copy_len = utf8SafeTruncateLen(msg, buffer_capacity);
         @memcpy(self.buf[0..copy_len], msg[0..copy_len]);
         self.len = copy_len;
         self.truncated = msg.len > buffer_capacity;
@@ -158,6 +178,24 @@ pub const ErrorDetail = struct {
         self.set(err_type, text);
     }
 
+    /// Overwrites `diag` (when non-null) with `msg` if non-empty, otherwise with `fallback`.
+    pub fn setFallback(
+        diag: ?*ErrorDetail,
+        err_type: ErrorType,
+        msg: ?[*:0]const u8,
+        fallback: []const u8,
+    ) void {
+        const out = diag orelse return;
+        if (msg) |ptr| {
+            const span = std.mem.span(ptr);
+            if (span.len > 0) {
+                out.set(err_type, span);
+                return;
+            }
+        }
+        out.set(err_type, fallback);
+    }
+
     pub fn captureResult(diag: ?*ErrorDetail, result: *c.duckdb_result) void {
         const out = diag orelse return;
         const err_type = ErrorType.fromRaw(c.duckdb_result_error_type(result));
@@ -166,9 +204,13 @@ pub const ErrorDetail = struct {
     }
 
     /// Reads type and message from `err_data` without taking ownership or destroying it.
+    /// Clears `diag` if `err_data` is null or carries no error so stale diagnostics do not persist.
     pub fn captureErrorData(diag: ?*ErrorDetail, err_data: c.duckdb_error_data) void {
         const out = diag orelse return;
-        if (err_data == null or !c.duckdb_error_data_has_error(err_data)) return;
+        if (err_data == null or !c.duckdb_error_data_has_error(err_data)) {
+            out.reset();
+            return;
+        }
         const err_type = ErrorType.fromRaw(c.duckdb_error_data_error_type(err_data));
         const raw_msg: ?[*:0]const u8 = c.duckdb_error_data_message(err_data);
         out.setCString(err_type, raw_msg);
@@ -179,6 +221,7 @@ pub const ErrorDetail = struct {
     pub fn captureAndDestroyErrorData(diag: ?*ErrorDetail, err_data: *c.duckdb_error_data) bool {
         defer c.duckdb_destroy_error_data(err_data);
         if (err_data.* == null or !c.duckdb_error_data_has_error(err_data.*)) {
+            if (diag) |out| out.reset();
             return false;
         }
         captureErrorData(diag, err_data.*);
@@ -217,8 +260,94 @@ test "ErrorDetail truncates messages beyond buffer_capacity" {
     try std.testing.expectEqualSlices(u8, long_msg[0..ErrorDetail.buffer_capacity], diag.slice());
 }
 
-test "ErrorDetail setCString handles null and text" {
+test "ErrorDetail UTF-8 truncation drops split 2B/3B/4B codepoints and falls back on malformed UTF-8" {
+    const cap = ErrorDetail.buffer_capacity;
     var diag: ErrorDetail = .empty;
+
+    // 2-byte UTF-8 ("é" = C3 A9) straddling byte 2048.
+    {
+        var buf: [cap + 1]u8 = @splat('a');
+        buf[cap - 1] = 0xC3;
+        buf[cap] = 0xA9;
+        diag.set(.io, &buf);
+        try std.testing.expect(diag.truncated);
+        try std.testing.expectEqual(cap - 1, diag.slice().len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(diag.slice()));
+    }
+
+    // 2-byte UTF-8 ending cleanly at byte 2048 is retained in full.
+    {
+        var buf: [cap + 1]u8 = @splat('a');
+        buf[cap - 2] = 0xC3;
+        buf[cap - 1] = 0xA9;
+        diag.set(.io, &buf);
+        try std.testing.expect(diag.truncated);
+        try std.testing.expectEqual(cap, diag.slice().len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(diag.slice()));
+    }
+
+    // 3-byte UTF-8 ("東" = E6 9D B1) split after 1 byte and after 2 bytes.
+    {
+        var buf: [cap + 2]u8 = @splat('a');
+        buf[cap - 1] = 0xE6;
+        buf[cap] = 0x9D;
+        buf[cap + 1] = 0xB1;
+        diag.set(.io, &buf);
+        try std.testing.expect(diag.truncated);
+        try std.testing.expectEqual(cap - 1, diag.slice().len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(diag.slice()));
+    }
+    {
+        var buf: [cap + 1]u8 = @splat('a');
+        buf[cap - 2] = 0xE6;
+        buf[cap - 1] = 0x9D;
+        buf[cap] = 0xB1;
+        diag.set(.io, &buf);
+        try std.testing.expect(diag.truncated);
+        try std.testing.expectEqual(cap - 2, diag.slice().len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(diag.slice()));
+    }
+
+    // 4-byte UTF-8 ("😀" = F0 9F 98 80) split after 1, 2, and 3 bytes, and exact fit.
+    inline for ([_]usize{ 1, 2, 3 }) |prefix_len| {
+        var buf: [cap + (4 - prefix_len)]u8 = @splat('a');
+        const start = cap - prefix_len;
+        @memcpy(buf[start .. start + 4], "\xF0\x9F\x98\x80");
+        diag.set(.io, &buf);
+        try std.testing.expect(diag.truncated);
+        try std.testing.expectEqual(start, diag.slice().len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(diag.slice()));
+    }
+    {
+        var buf: [cap + 1]u8 = @splat('a');
+        @memcpy(buf[cap - 4 .. cap], "\xF0\x9F\x98\x80");
+        diag.set(.io, &buf);
+        try std.testing.expect(diag.truncated);
+        try std.testing.expectEqual(cap, diag.slice().len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(diag.slice()));
+    }
+
+    // Malformed UTF-8 (4 trailing continuation bytes and invalid lead byte) falls back to cap.
+    {
+        var buf: [cap + 2]u8 = @splat('a');
+        @memset(buf[cap - 4 .. cap], 0x80);
+        diag.set(.io, &buf);
+        try std.testing.expect(diag.truncated);
+        try std.testing.expectEqual(cap, diag.slice().len);
+    }
+    {
+        var buf: [cap + 2]u8 = @splat('a');
+        buf[cap - 1] = 0xFF;
+        diag.set(.io, &buf);
+        try std.testing.expect(diag.truncated);
+        try std.testing.expectEqual(cap, diag.slice().len);
+    }
+}
+
+test "ErrorDetail setCString and setFallback overwrite stale state" {
+    var diag: ErrorDetail = .empty;
+    diag.set(.constraint, "stale error");
+
     diag.setCString(.binder, null);
     try std.testing.expect(diag.hasError());
     try std.testing.expectEqualStrings("", diag.slice());
@@ -227,6 +356,20 @@ test "ErrorDetail setCString handles null and text" {
     const msg: [:0]const u8 = "missing column";
     diag.setCString(.binder, msg.ptr);
     try std.testing.expectEqualStrings("missing column", diag.slice());
+
+    ErrorDetail.setFallback(&diag, .settings, null, "fallback text");
+    try std.testing.expectEqual(ErrorType.settings, diag.error_type);
+    try std.testing.expectEqualStrings("fallback text", diag.slice());
+
+    const empty_z: [:0]const u8 = "";
+    ErrorDetail.setFallback(&diag, .parser, empty_z.ptr, "empty fallback");
+    try std.testing.expectEqual(ErrorType.parser, diag.error_type);
+    try std.testing.expectEqualStrings("empty fallback", diag.slice());
+
+    const non_empty: [:0]const u8 = "primary message";
+    ErrorDetail.setFallback(&diag, .catalog, non_empty.ptr, "unused fallback");
+    try std.testing.expectEqual(ErrorType.catalog, diag.error_type);
+    try std.testing.expectEqualStrings("primary message", diag.slice());
 }
 
 test "ErrorType.fromRaw maps non-monotonic tail and unknown fallback" {
@@ -237,11 +380,17 @@ test "ErrorType.fromRaw maps non-monotonic tail and unknown fallback" {
     try std.testing.expectEqual(ErrorType.unknown, ErrorType.fromRaw(@intCast(999)));
 }
 
-test "ErrorDetail.captureAndDestroyErrorData reads and frees C error data" {
+test "ErrorDetail.captureAndDestroyErrorData reads, clears stale diag, and frees C error data" {
     var diag: ErrorDetail = .empty;
     var err_data = c.duckdb_create_error_data(c.DUCKDB_ERROR_CONSTRAINT, "duplicate key");
     const had_err = ErrorDetail.captureAndDestroyErrorData(&diag, &err_data);
     try std.testing.expect(had_err);
     try std.testing.expectEqual(ErrorType.constraint, diag.error_type);
     try std.testing.expectEqualStrings("duplicate key", diag.slice());
+
+    var null_err: c.duckdb_error_data = null;
+    try std.testing.expect(!ErrorDetail.captureAndDestroyErrorData(&diag, &null_err));
+    try std.testing.expect(!diag.hasError());
+    try std.testing.expectEqualStrings("", diag.slice());
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
 }

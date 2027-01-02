@@ -6,375 +6,28 @@ const types = @import("types.zig");
 const TypeId = types.TypeId;
 const LogicalType = types.LogicalType;
 const Value = types.Value;
+const Vector = @import("vector.zig").Vector;
 
-/// Direct bit-level wrapper over a DuckDB vector's validity mask (`u64` words).
-/// Bit `row & 63` in `words[row >> 6]` is `1` when valid and `0` when NULL.
-/// Borrowed from the parent `DataChunk` and invalidated on `reset()` or `deinit()`.
-pub const ValidityMask = struct {
-    words: [*]u64,
-
-    pub inline fn isValid(self: ValidityMask, row: usize) bool {
-        return (self.words[row >> 6] & (@as(u64, 1) << @as(u6, @intCast(row & 63)))) != 0;
-    }
-
-    pub inline fn setValid(self: ValidityMask, row: usize) void {
-        self.words[row >> 6] |= @as(u64, 1) << @as(u6, @intCast(row & 63));
-    }
-
-    pub inline fn setNull(self: ValidityMask, row: usize) void {
-        self.words[row >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(row & 63)));
-    }
-
-    pub inline fn set(self: ValidityMask, row: usize, valid: bool) void {
-        if (valid) {
-            self.setValid(row);
-        } else {
-            self.setNull(row);
-        }
-    }
-
-    pub fn setAllValid(self: ValidityMask, row_count: usize) void {
-        if (row_count == 0) return;
-        const full_words = row_count >> 6;
-        @memset(self.words[0..full_words], std.math.maxInt(u64));
-        const rem: u6 = @intCast(row_count & 63);
-        if (rem != 0) {
-            self.words[full_words] |= (@as(u64, 1) << rem) - 1;
-        }
-    }
-
-    pub fn setAllNull(self: ValidityMask, row_count: usize) void {
-        if (row_count == 0) return;
-        const full_words = row_count >> 6;
-        @memset(self.words[0..full_words], 0);
-        const rem: u6 = @intCast(row_count & 63);
-        if (rem != 0) {
-            self.words[full_words] &= ~((@as(u64, 1) << rem) - 1);
-        }
-    }
-};
-
-/// Non-owning borrowed view over a single column vector inside a `DataChunk`.
-/// Invalidated when the parent `DataChunk` calls `reset()` or `deinit()`.
-pub const Vector = struct {
-    raw: c.duckdb_vector,
-
-    pub fn typeId(self: Vector) TypeId {
-        var lt = c.duckdb_vector_get_column_type(self.raw);
-        defer c.duckdb_destroy_logical_type(&lt);
-        return TypeId.fromRaw(c.duckdb_get_type_id(lt));
-    }
-
-    pub fn logicalType(self: Vector) Error!LogicalType {
-        const lt = c.duckdb_vector_get_column_type(self.raw);
+/// Creates a `DataChunk` from raw `duckdb_logical_type` handles without taking ownership.
+/// Rejects empty schemas as well as `.invalid` and `.any` column types.
+pub fn initFromRawLogicalTypes(raw_types: []const c.duckdb_logical_type) Error!DataChunk {
+    if (raw_types.len == 0) return error.InvalidArgument;
+    for (raw_types) |lt| {
         if (lt == null) return error.InvalidArgument;
-        return LogicalType.fromOwnedRaw(lt);
+        const tid = TypeId.fromRaw(c.duckdb_get_type_id(lt));
+        if (tid == .invalid or tid == .any) return error.InvalidArgument;
     }
-
-    pub fn rawData(self: Vector) [*]u8 {
-        return @ptrCast(c.duckdb_vector_get_data(self.raw).?);
-    }
-
-    pub fn rawValidity(self: Vector) ?[*]u64 {
-        return c.duckdb_vector_get_validity(self.raw);
-    }
-
-    pub fn ensureValidity(self: Vector) ValidityMask {
-        c.duckdb_vector_ensure_validity_writable(self.raw);
-        return .{ .words = c.duckdb_vector_get_validity(self.raw).? };
-    }
-
-    pub inline fn isValid(self: Vector, row: usize) bool {
-        const words = self.rawValidity() orelse return true;
-        return (ValidityMask{ .words = words }).isValid(row);
-    }
-
-    pub fn setNull(self: Vector, row: usize) void {
-        self.ensureValidity().setNull(row);
-    }
-
-    pub fn setValid(self: Vector, row: usize) void {
-        if (self.rawValidity()) |words| {
-            (ValidityMask{ .words = words }).setValid(row);
-        }
-    }
-
-    pub fn setValidity(self: Vector, row: usize, valid: bool) void {
-        if (valid) {
-            self.setValid(row);
-        } else {
-            self.setNull(row);
-        }
-    }
-
-    pub fn sliceMut(self: Vector, comptime T: type, len: usize) Error![]T {
-        if (self.typeId() != TypeId.fromZigType(T)) return error.TypeMismatch;
-        if (len > DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        const base: [*]T = @ptrCast(@alignCast(c.duckdb_vector_get_data(self.raw).?));
-        return base[0..len];
-    }
-
-    /// Returns a read-only zero-copy slice over the vector's backing buffer.
-    /// For `bool`, callers should check `isValid(row)` before dereferencing or use
-    /// `getScalar(bool, row)` so uninitialized NULL slots cannot trigger non-0/1 `bool` UB.
-    pub fn sliceConst(self: Vector, comptime T: type, len: usize) Error![]const T {
-        if (self.typeId() != TypeId.fromZigType(T)) return error.TypeMismatch;
-        if (len > DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        const base: [*]const T = @ptrCast(@alignCast(c.duckdb_vector_get_data(self.raw).?));
-        return base[0..len];
-    }
-
-    pub fn writeSlice(self: Vector, comptime T: type, values: []const T) Error!void {
-        const dst = try self.sliceMut(T, values.len);
-        if (values.len > 0) {
-            @memcpy(dst, values);
-            if (self.rawValidity()) |words| {
-                (ValidityMask{ .words = words }).setAllValid(values.len);
-            }
-        }
-    }
-
-    pub fn writeOptionals(self: Vector, comptime T: type, values: []const ?T) Error!void {
-        const dst = try self.sliceMut(T, values.len);
-        var mask: ?ValidityMask = if (self.rawValidity()) |words| .{ .words = words } else null;
-        for (values, 0..) |maybe_val, row| {
-            if (maybe_val) |val| {
-                dst[row] = val;
-                if (mask) |m| m.setValid(row);
-            } else {
-                dst[row] = defaultScalar(T);
-                if (mask == null) {
-                    mask = self.ensureValidity();
-                }
-                mask.?.setNull(row);
-            }
-        }
-    }
-
-    pub fn setScalar(self: Vector, comptime T: type, row: usize, value: ?T) Error!void {
-        if (self.typeId() != TypeId.fromZigType(T)) return error.TypeMismatch;
-        if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        const base: [*]T = @ptrCast(@alignCast(c.duckdb_vector_get_data(self.raw).?));
-        if (value) |v| {
-            base[row] = v;
-            self.setValid(row);
-        } else {
-            base[row] = defaultScalar(T);
-            self.setNull(row);
-        }
-    }
-
-    pub fn getScalar(self: Vector, comptime T: type, row: usize) Error!?T {
-        if (self.typeId() != TypeId.fromZigType(T)) return error.TypeMismatch;
-        if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        if (!self.isValid(row)) return null;
-        if (T == bool) {
-            const base: [*]const u8 = @ptrCast(c.duckdb_vector_get_data(self.raw).?);
-            return base[row] != 0;
-        }
-        const base: [*]const T = @ptrCast(@alignCast(c.duckdb_vector_get_data(self.raw).?));
-        return base[row];
-    }
-
-    pub fn setString(self: Vector, row: usize, bytes: []const u8) Error!void {
-        try self.setBytesChecked(.varchar, row, bytes);
-    }
-
-    pub fn setOptionalString(self: Vector, row: usize, maybe_bytes: ?[]const u8) Error!void {
-        if (self.typeId() != .varchar) return error.TypeMismatch;
-        if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        if (maybe_bytes) |bytes| {
-            try validateUtf8(bytes);
-            c.duckdb_unsafe_vector_assign_string_element_len(
-                self.raw,
-                row,
-                c_internal.emptySafePtr(bytes),
-                bytes.len,
-            );
-            self.setValid(row);
-        } else {
-            self.setNull(row);
-        }
-    }
-
-    pub fn writeStrings(self: Vector, values: []const []const u8) Error!void {
-        if (self.typeId() != .varchar) return error.TypeMismatch;
-        if (values.len > DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        for (values) |bytes| {
-            try validateUtf8(bytes);
-        }
-        for (values, 0..) |bytes, row| {
-            c.duckdb_unsafe_vector_assign_string_element_len(
-                self.raw,
-                row,
-                c_internal.emptySafePtr(bytes),
-                bytes.len,
-            );
-        }
-        if (self.rawValidity()) |words| {
-            (ValidityMask{ .words = words }).setAllValid(values.len);
-        }
-    }
-
-    pub fn writeOptionalStrings(self: Vector, values: []const ?[]const u8) Error!void {
-        if (self.typeId() != .varchar) return error.TypeMismatch;
-        if (values.len > DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        for (values) |maybe_bytes| {
-            if (maybe_bytes) |bytes| {
-                try validateUtf8(bytes);
-            }
-        }
-        var mask: ?ValidityMask = if (self.rawValidity()) |words| .{ .words = words } else null;
-        for (values, 0..) |maybe_bytes, row| {
-            if (maybe_bytes) |bytes| {
-                c.duckdb_unsafe_vector_assign_string_element_len(
-                    self.raw,
-                    row,
-                    c_internal.emptySafePtr(bytes),
-                    bytes.len,
-                );
-                if (mask) |m| m.setValid(row);
-            } else {
-                if (mask == null) {
-                    mask = self.ensureValidity();
-                }
-                mask.?.setNull(row);
-            }
-        }
-    }
-
-    /// Returns a borrowed slice valid until the parent `DataChunk` calls `reset()` or `deinit()`.
-    pub fn getString(self: Vector, row: usize) Error!?[]const u8 {
-        return self.getBytesChecked(.varchar, row);
-    }
-
-    pub fn setBlob(self: Vector, row: usize, bytes: []const u8) Error!void {
-        try self.setBytesChecked(.blob, row, bytes);
-    }
-
-    pub fn setOptionalBlob(self: Vector, row: usize, maybe_bytes: ?[]const u8) Error!void {
-        if (self.typeId() != .blob) return error.TypeMismatch;
-        if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        if (maybe_bytes) |bytes| {
-            c.duckdb_vector_assign_string_element_len(
-                self.raw,
-                row,
-                c_internal.emptySafePtr(bytes),
-                bytes.len,
-            );
-            self.setValid(row);
-        } else {
-            self.setNull(row);
-        }
-    }
-
-    /// Returns a borrowed slice valid until the parent `DataChunk` calls `reset()` or `deinit()`.
-    pub fn getBlob(self: Vector, row: usize) Error!?[]const u8 {
-        return self.getBytesChecked(.blob, row);
-    }
-
-    pub fn setValue(self: Vector, row: usize, value: Value) Error!void {
-        if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        switch (value) {
-            .null_val => {
-                if (self.typeId() == .boolean) {
-                    const base: [*]u8 = @ptrCast(c.duckdb_vector_get_data(self.raw).?);
-                    base[row] = 0;
-                }
-                self.setNull(row);
-            },
-            .boolean => |v| try self.setScalar(bool, row, v),
-            .int8 => |v| try self.setScalar(i8, row, v),
-            .int16 => |v| try self.setScalar(i16, row, v),
-            .int32 => |v| try self.setScalar(i32, row, v),
-            .int64 => |v| try self.setScalar(i64, row, v),
-            .uint8 => |v| try self.setScalar(u8, row, v),
-            .uint16 => |v| try self.setScalar(u16, row, v),
-            .uint32 => |v| try self.setScalar(u32, row, v),
-            .uint64 => |v| try self.setScalar(u64, row, v),
-            .float32 => |v| try self.setScalar(f32, row, v),
-            .float64 => |v| try self.setScalar(f64, row, v),
-            .varchar => |v| try self.setString(row, v),
-            .blob => |v| try self.setBlob(row, v),
-        }
-    }
-
-    pub fn getValue(self: Vector, row: usize) Error!Value {
-        if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        if (!self.isValid(row)) return .null_val;
-        return switch (self.typeId()) {
-            .boolean => .{ .boolean = (try self.getScalar(bool, row)).? },
-            .tinyint => .{ .int8 = (try self.getScalar(i8, row)).? },
-            .smallint => .{ .int16 = (try self.getScalar(i16, row)).? },
-            .integer => .{ .int32 = (try self.getScalar(i32, row)).? },
-            .bigint => .{ .int64 = (try self.getScalar(i64, row)).? },
-            .utinyint => .{ .uint8 = (try self.getScalar(u8, row)).? },
-            .usmallint => .{ .uint16 = (try self.getScalar(u16, row)).? },
-            .uinteger => .{ .uint32 = (try self.getScalar(u32, row)).? },
-            .ubigint => .{ .uint64 = (try self.getScalar(u64, row)).? },
-            .float => .{ .float32 = (try self.getScalar(f32, row)).? },
-            .double => .{ .float64 = (try self.getScalar(f64, row)).? },
-            .varchar => .{ .varchar = (try self.getString(row)).? },
-            .blob => .{ .blob = (try self.getBlob(row)).? },
-            else => error.TypeMismatch,
-        };
-    }
-
-    fn validateUtf8(bytes: []const u8) Error!void {
-        if (bytes.len == 0) return;
-        var err_data = c.duckdb_valid_utf8_check(c_internal.emptySafePtr(bytes), bytes.len);
-        if (err_data != null) {
-            c.duckdb_destroy_error_data(&err_data);
-            return error.InvalidArgument;
-        }
-    }
-
-    fn setBytesChecked(self: Vector, expected_type: TypeId, row: usize, bytes: []const u8) Error!void {
-        if (self.typeId() != expected_type) return error.TypeMismatch;
-        if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        if (expected_type == .varchar) {
-            try validateUtf8(bytes);
-            c.duckdb_unsafe_vector_assign_string_element_len(
-                self.raw,
-                row,
-                c_internal.emptySafePtr(bytes),
-                bytes.len,
-            );
-        } else {
-            c.duckdb_vector_assign_string_element_len(
-                self.raw,
-                row,
-                c_internal.emptySafePtr(bytes),
-                bytes.len,
-            );
-        }
-        self.setValid(row);
-    }
-
-    fn getBytesChecked(self: Vector, expected_type: TypeId, row: usize) Error!?[]const u8 {
-        if (self.typeId() != expected_type) return error.TypeMismatch;
-        if (row >= DataChunk.vectorSize()) return error.ChunkCapacityExceeded;
-        if (!self.isValid(row)) return null;
-        // Index in-place: inlined duckdb_string_t (<=12B) lives inside the vector buffer.
-        const base: [*]c.duckdb_string_t = @ptrCast(@alignCast(c.duckdb_vector_get_data(self.raw).?));
-        const elem = &base[row];
-        const len = c.duckdb_string_t_length(elem.*);
-        if (len == 0) return "";
-        const ptr: [*]const u8 = @ptrCast(c.duckdb_string_t_data(elem));
-        return ptr[0..len];
-    }
-
-    fn defaultScalar(comptime T: type) T {
-        return if (T == bool) false else 0;
-    }
-};
+    const raw_chunk = c.duckdb_create_data_chunk(@constCast(raw_types.ptr), raw_types.len);
+    if (raw_chunk == null) return error.OutOfMemory;
+    return .{ .raw = raw_chunk };
+}
 
 /// Owning wrapper over `duckdb_data_chunk`.
 pub const DataChunk = struct {
     raw: ?c.duckdb_data_chunk,
 
     pub fn vectorSize() usize {
-        return @intCast(c.duckdb_vector_size());
+        return c_internal.vectorSize();
     }
 
     pub fn initTypes(gpa: std.mem.Allocator, type_ids: []const TypeId) Error!DataChunk {
@@ -396,9 +49,7 @@ pub const DataChunk = struct {
             created += 1;
         }
 
-        const raw_chunk = c.duckdb_create_data_chunk(raw_types.ptr, raw_types.len);
-        if (raw_chunk == null) return error.OutOfMemory;
-        return .{ .raw = raw_chunk };
+        return initFromRawLogicalTypes(raw_types);
     }
 
     /// Creates a `DataChunk` from caller-owned `LogicalType` handles without destroying them.
@@ -408,14 +59,10 @@ pub const DataChunk = struct {
         defer gpa.free(raw_types);
 
         for (logical_types, 0..) |lt, i| {
-            const tid = lt.typeId();
-            if (tid == .invalid or tid == .any) return error.InvalidArgument;
-            raw_types[i] = lt.raw.?;
+            raw_types[i] = lt.raw orelse return error.InvalidArgument;
         }
 
-        const raw_chunk = c.duckdb_create_data_chunk(raw_types.ptr, raw_types.len);
-        if (raw_chunk == null) return error.OutOfMemory;
-        return .{ .raw = raw_chunk };
+        return initFromRawLogicalTypes(raw_types);
     }
 
     pub fn fromOwnedRaw(raw: c.duckdb_data_chunk) DataChunk {
@@ -457,46 +104,11 @@ pub const DataChunk = struct {
     pub fn vector(self: *const DataChunk, col_idx: usize) Error!Vector {
         const r = self.raw orelse return error.InvalidArgument;
         if (col_idx >= self.columnCount()) return error.IndexOutOfBounds;
-        return .{ .raw = c.duckdb_data_chunk_get_vector(r, col_idx) };
+        const raw_vec = c.duckdb_data_chunk_get_vector(r, col_idx);
+        if (raw_vec == null) return error.InvalidArgument;
+        return Vector.fromRaw(raw_vec, vectorSize());
     }
 };
-
-test "ValidityMask bit boundaries and bulk operations" {
-    const cap = DataChunk.vectorSize();
-    const num_words = (cap + 63) >> 6;
-    const words = try std.testing.allocator.alloc(u64, num_words);
-    defer std.testing.allocator.free(words);
-    @memset(words, 0);
-
-    const mask = ValidityMask{ .words = words.ptr };
-    const boundary_rows = [_]usize{ 0, 63, 64, 65, cap - 1 };
-
-    for (boundary_rows) |row| {
-        try std.testing.expect(!mask.isValid(row));
-        mask.setValid(row);
-        try std.testing.expect(mask.isValid(row));
-        mask.setNull(row);
-        try std.testing.expect(!mask.isValid(row));
-        mask.set(row, true);
-        try std.testing.expect(mask.isValid(row));
-        mask.set(row, false);
-        try std.testing.expect(!mask.isValid(row));
-    }
-
-    mask.setAllValid(70);
-    try std.testing.expect(mask.isValid(0));
-    try std.testing.expect(mask.isValid(63));
-    try std.testing.expect(mask.isValid(64));
-    try std.testing.expect(mask.isValid(69));
-    try std.testing.expect(!mask.isValid(70));
-
-    mask.setAllNull(65);
-    try std.testing.expect(!mask.isValid(0));
-    try std.testing.expect(!mask.isValid(63));
-    try std.testing.expect(!mask.isValid(64));
-    try std.testing.expect(mask.isValid(65));
-    try std.testing.expect(mask.isValid(69));
-}
 
 test "DataChunk wide schema round-trips all scalar types, strings, and blobs" {
     const schema = [_]TypeId{
@@ -571,10 +183,16 @@ test "DataChunk wide schema round-trips all scalar types, strings, and blobs" {
     try std.testing.expectEqualStrings("hello", (try v_str.getValue(0)).varchar);
     try std.testing.expectEqualSlices(u8, "\x00\x01\xfe\xff", (try v_blob.getValue(0)).blob);
 
-    // Setting null via setValue works on any vector type.
+    // Setting null via setValue zeros scalar slots consistently across scalar types.
     try v_i32.setValue(0, .null_val);
     try std.testing.expectEqual(Value.null_val, try v_i32.getValue(0));
     try std.testing.expect((try v_i32.getScalar(i32, 0)) == null);
+    try std.testing.expectEqual(@as(i32, 0), (try v_i32.sliceConst(i32, 1))[0]);
+
+    try v_bool.setValue(0, .null_val);
+    try std.testing.expectEqual(@as(u8, 0), v_bool.rawData()[0]);
+    try v_f64.setValue(0, .null_val);
+    try std.testing.expectEqual(@as(f64, 0.0), (try v_f64.sliceConst(f64, 1))[0]);
 }
 
 test "DataChunk.initLogicalTypes borrows caller logical types" {
@@ -602,6 +220,93 @@ test "DataChunk.initLogicalTypes borrows caller logical types" {
     );
 }
 
+test "Vector getScalarWidened supports lossless category-preserving widening" {
+    const schema = [_]TypeId{
+        .tinyint,
+        .smallint,
+        .integer,
+        .bigint,
+        .utinyint,
+        .usmallint,
+        .uinteger,
+        .ubigint,
+        .float,
+        .double,
+        .boolean,
+    };
+
+    var chunk = try DataChunk.initTypes(std.testing.allocator, &schema);
+    defer chunk.deinit();
+
+    const v_i8 = try chunk.vector(0);
+    const v_i16 = try chunk.vector(1);
+    const v_i32 = try chunk.vector(2);
+    const v_i64 = try chunk.vector(3);
+    const v_u8 = try chunk.vector(4);
+    const v_u16 = try chunk.vector(5);
+    const v_u32 = try chunk.vector(6);
+    const v_u64 = try chunk.vector(7);
+    const v_f32 = try chunk.vector(8);
+    const v_f64 = try chunk.vector(9);
+    const v_bool = try chunk.vector(10);
+
+    try v_i8.setScalar(i8, 0, -42);
+    try v_i8.setScalar(i8, 1, null);
+    try v_i16.setScalar(i16, 0, -1234);
+    try v_i32.setScalar(i32, 0, -100_000);
+    try v_i64.setScalar(i64, 0, -9_000_000_000);
+
+    try v_u8.setScalar(u8, 0, 250);
+    try v_u8.setScalar(u8, 1, null);
+    try v_u16.setScalar(u16, 0, 60_000);
+    try v_u32.setScalar(u32, 0, 4_000_000_000);
+    try v_u64.setScalar(u64, 0, 18_000_000_000_000);
+
+    try v_f32.setScalar(f32, 0, 1.5);
+    try v_f32.setScalar(f32, 1, null);
+    try v_f64.setScalar(f64, 0, 3.25);
+    try v_bool.setScalar(bool, 0, true);
+
+    // Signed widening and exact matches.
+    try std.testing.expectEqual(@as(?i16, -42), try v_i8.getScalarWidened(i16, 0));
+    try std.testing.expectEqual(@as(?i32, -42), try v_i8.getScalarWidened(i32, 0));
+    try std.testing.expectEqual(@as(?i64, -42), try v_i8.getScalarWidened(i64, 0));
+    try std.testing.expectEqual(@as(?i64, null), try v_i8.getScalarWidened(i64, 1));
+    try std.testing.expectEqual(@as(?i32, -1234), try v_i16.getScalarWidened(i32, 0));
+    try std.testing.expectEqual(@as(?i64, -1234), try v_i16.getScalarWidened(i64, 0));
+    try std.testing.expectEqual(@as(?i64, -100_000), try v_i32.getScalarWidened(i64, 0));
+    try std.testing.expectEqual(@as(?i64, -9_000_000_000), try v_i64.getScalarWidened(i64, 0));
+
+    // Unsigned widening and exact matches.
+    try std.testing.expectEqual(@as(?u16, 250), try v_u8.getScalarWidened(u16, 0));
+    try std.testing.expectEqual(@as(?u32, 250), try v_u8.getScalarWidened(u32, 0));
+    try std.testing.expectEqual(@as(?u64, 250), try v_u8.getScalarWidened(u64, 0));
+    try std.testing.expectEqual(@as(?u64, null), try v_u8.getScalarWidened(u64, 1));
+    try std.testing.expectEqual(@as(?u32, 60_000), try v_u16.getScalarWidened(u32, 0));
+    try std.testing.expectEqual(@as(?u64, 60_000), try v_u16.getScalarWidened(u64, 0));
+    try std.testing.expectEqual(@as(?u64, 4_000_000_000), try v_u32.getScalarWidened(u64, 0));
+    try std.testing.expectEqual(@as(?u64, 18_000_000_000_000), try v_u64.getScalarWidened(u64, 0));
+
+    // Floating-point widening and exact matches.
+    try std.testing.expectEqual(@as(?f64, 1.5), try v_f32.getScalarWidened(f64, 0));
+    try std.testing.expectEqual(@as(?f64, null), try v_f32.getScalarWidened(f64, 1));
+    try std.testing.expectEqual(@as(?f64, 3.25), try v_f64.getScalarWidened(f64, 0));
+    try std.testing.expectEqual(@as(?bool, true), try v_bool.getScalarWidened(bool, 0));
+
+    // Reject narrowing and cross-category conversions (including on NULL rows).
+    try std.testing.expectError(error.TypeMismatch, v_i64.getScalarWidened(i32, 0));
+    try std.testing.expectError(error.TypeMismatch, v_i32.getScalarWidened(i16, 0));
+    try std.testing.expectError(error.TypeMismatch, v_u32.getScalarWidened(u16, 0));
+    try std.testing.expectError(error.TypeMismatch, v_f64.getScalarWidened(f32, 0));
+    try std.testing.expectError(error.TypeMismatch, v_i8.getScalarWidened(f64, 0));
+    try std.testing.expectError(error.TypeMismatch, v_i32.getScalarWidened(f64, 0));
+    try std.testing.expectError(error.TypeMismatch, v_u8.getScalarWidened(i16, 0));
+    try std.testing.expectError(error.TypeMismatch, v_i8.getScalarWidened(u16, 0));
+    try std.testing.expectError(error.TypeMismatch, v_i8.getScalarWidened(f64, 1));
+    try std.testing.expectError(error.TypeMismatch, v_bool.getScalarWidened(u8, 0));
+    try std.testing.expectError(error.ChunkCapacityExceeded, v_i8.getScalarWidened(i64, chunk.capacity()));
+}
+
 test "Vector sliceMut, writeSlice, writeOptionals, and lazy validity allocation" {
     var chunk = try DataChunk.initTypes(std.testing.allocator, &.{.bigint});
     defer chunk.deinit();
@@ -609,7 +314,6 @@ test "Vector sliceMut, writeSlice, writeOptionals, and lazy validity allocation"
     const vec = try chunk.vector(0);
     try std.testing.expect(vec.rawValidity() == null);
 
-    // sliceMut direct write keeps validity null.
     const raw_dst = try vec.sliceMut(i64, 4);
     raw_dst[0] = 10;
     raw_dst[1] = 20;
@@ -618,17 +322,14 @@ test "Vector sliceMut, writeSlice, writeOptionals, and lazy validity allocation"
     try std.testing.expect(vec.rawValidity() == null);
     try std.testing.expectEqualSlices(i64, &.{ 10, 20, 30, 40 }, try vec.sliceConst(i64, 4));
 
-    // writeSlice leaves validity null when none was allocated.
     try vec.writeSlice(i64, &.{ 1, 2, 3, 4 });
     try std.testing.expect(vec.rawValidity() == null);
     try std.testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, try vec.sliceConst(i64, 4));
 
-    // writeOptionals without nulls leaves validity null.
     try vec.writeOptionals(i64, &.{ 5, 6, 7, 8 });
     try std.testing.expect(vec.rawValidity() == null);
     try std.testing.expectEqual(@as(?i64, 7), try vec.getScalar(i64, 2));
 
-    // writeOptionals with a null allocates validity lazily.
     try vec.writeOptionals(i64, &.{ 9, null, 11, null });
     try std.testing.expect(vec.rawValidity() != null);
     try std.testing.expectEqual(@as(?i64, 9), try vec.getScalar(i64, 0));
@@ -636,21 +337,18 @@ test "Vector sliceMut, writeSlice, writeOptionals, and lazy validity allocation"
     try std.testing.expectEqual(@as(?i64, 11), try vec.getScalar(i64, 2));
     try std.testing.expectEqual(@as(?i64, null), try vec.getScalar(i64, 3));
 
-    // Subsequent writeOptionals updates previously allocated validity bits accurately.
     try vec.writeOptionals(i64, &.{ null, 22, null, 44 });
     try std.testing.expectEqual(@as(?i64, null), try vec.getScalar(i64, 0));
     try std.testing.expectEqual(@as(?i64, 22), try vec.getScalar(i64, 1));
     try std.testing.expectEqual(@as(?i64, null), try vec.getScalar(i64, 2));
     try std.testing.expectEqual(@as(?i64, 44), try vec.getScalar(i64, 3));
 
-    // Subsequent writeSlice marks previously allocated validity bits all-valid.
     try vec.writeSlice(i64, &.{ 100, 200, 300, 400 });
     try std.testing.expectEqual(@as(?i64, 100), try vec.getScalar(i64, 0));
     try std.testing.expectEqual(@as(?i64, 200), try vec.getScalar(i64, 1));
     try std.testing.expectEqual(@as(?i64, 300), try vec.getScalar(i64, 2));
     try std.testing.expectEqual(@as(?i64, 400), try vec.getScalar(i64, 3));
 
-    // reset() clears chunk size and drops validity mask back to null.
     try chunk.setSize(4);
     chunk.reset();
     try std.testing.expectEqual(@as(usize, 0), chunk.size());
@@ -667,15 +365,15 @@ test "Vector strings and blobs across inline/heap boundaries, UTF-8, embedded NU
 
     const long_ascii_buf: [128]u8 = @splat('a');
     const long_ascii: []const u8 = &long_ascii_buf;
-    const long_jp = "東京都渋谷区でDuckDBのテスト"; // > 12 UTF-8 bytes
+    const long_jp = "東京都渋谷区でDuckDBのテスト";
     const embedded_nul = "a\x00b";
 
     const samples = [_]?[]const u8{
         "",
         "abc",
-        "東京", // 6 UTF-8 bytes (inlined)
-        "0123456789ab", // exact 12B inline boundary
-        "0123456789abc", // exact 13B heap boundary
+        "東京",
+        "0123456789ab",
+        "0123456789abc",
         long_ascii,
         long_jp,
         null,
@@ -695,7 +393,6 @@ test "Vector strings and blobs across inline/heap boundaries, UTF-8, embedded NU
         }
     }
 
-    // writeStrings without nulls after reset keeps validity null.
     chunk.reset();
     try std.testing.expect(v_str.rawValidity() == null);
     const non_null_strings = [_][]const u8{ "", "hi", "0123456789ab", "0123456789abc" };
@@ -705,13 +402,11 @@ test "Vector strings and blobs across inline/heap boundaries, UTF-8, embedded NU
         try std.testing.expectEqualStrings(exp, (try v_str.getString(row)).?);
     }
 
-    // setOptionalString toggles null and non-null.
     try v_str.setOptionalString(1, null);
     try std.testing.expect((try v_str.getString(1)) == null);
     try v_str.setOptionalString(1, "restored");
     try std.testing.expectEqualStrings("restored", (try v_str.getString(1)).?);
 
-    // BLOB with arbitrary binary bytes, empty, and null.
     const blob_data = "\x00\x01\x02\x7f\x80\xfe\xff\x00";
     try v_blob.setBlob(0, "");
     try v_blob.setBlob(1, blob_data);
@@ -757,11 +452,9 @@ test "Vector VARCHAR rejects invalid UTF-8 atomically without UAF and BLOB allow
     const v_str = try chunk.vector(0);
     const v_blob = try chunk.vector(1);
 
-    // Fresh vector rejects invalid UTF-8 without touching validity.
     try std.testing.expectError(error.InvalidArgument, v_str.setString(0, invalid_bytes));
     try std.testing.expect(v_str.rawValidity() == null);
 
-    // Write >12B heap string, reset (frees StringHeap), then retry all VARCHAR write paths.
     try v_str.setString(0, heap_str);
     try chunk.setSize(1);
     try std.testing.expectEqualStrings(heap_str, (try v_str.getString(0)).?);
@@ -776,8 +469,6 @@ test "Vector VARCHAR rejects invalid UTF-8 atomically without UAF and BLOB allow
     try std.testing.expectError(error.InvalidArgument, v_str.setValue(0, .{ .varchar = truncated_mb }));
     try std.testing.expect(v_str.rawValidity() == null);
 
-    // Atomic batch checks: valid element at index 0 must not overwrite existing data on failure,
-    // and writeOptionalStrings must not allocate or mutate validity on failure.
     try v_str.setString(0, "sentinel_value");
     try std.testing.expectError(error.InvalidArgument, v_str.writeStrings(&.{ "overwrite", invalid_bytes }));
     try std.testing.expectError(error.InvalidArgument, v_str.writeStrings(&.{ "overwrite", truncated_mb }));
@@ -795,7 +486,6 @@ test "Vector VARCHAR rejects invalid UTF-8 atomically without UAF and BLOB allow
     try std.testing.expect(v_str.rawValidity() == null);
     try std.testing.expectEqualStrings("sentinel_value", (try v_str.getString(0)).?);
 
-    // Existing validity mask is also preserved untouched on writeOptionalStrings failure.
     try v_str.setOptionalString(1, null);
     try std.testing.expect(v_str.rawValidity() != null);
     try std.testing.expectError(
@@ -805,7 +495,6 @@ test "Vector VARCHAR rejects invalid UTF-8 atomically without UAF and BLOB allow
     try std.testing.expectEqualStrings("sentinel_value", (try v_str.getString(0)).?);
     try std.testing.expect((try v_str.getString(1)) == null);
 
-    // Subsequent valid writes and reads succeed cleanly across all write paths.
     try v_str.setString(0, "after_err");
     try std.testing.expectEqualStrings("after_err", (try v_str.getString(0)).?);
     try v_str.setOptionalString(1, "opt_valid");
@@ -820,7 +509,6 @@ test "Vector VARCHAR rejects invalid UTF-8 atomically without UAF and BLOB allow
     try v_str.setValue(0, .{ .varchar = "via_value" });
     try std.testing.expectEqualStrings("via_value", (try v_str.getString(0)).?);
 
-    // BLOB vectors continue to accept arbitrary non-UTF-8 binary bytes.
     try v_blob.setBlob(0, raw_blob);
     try std.testing.expectEqualSlices(u8, raw_blob, (try v_blob.getBlob(0)).?);
     try v_blob.setValue(1, .{ .blob = raw_blob });
@@ -834,6 +522,7 @@ test "DataChunk and Vector error handling and idempotent deinit" {
     try std.testing.expectError(error.InvalidArgument, DataChunk.initTypes(std.testing.allocator, &.{ .integer, .list }));
     try std.testing.expectError(error.InvalidArgument, DataChunk.initTypes(std.testing.allocator, &.{.any}));
     try std.testing.expectError(error.InvalidArgument, DataChunk.initLogicalTypes(std.testing.allocator, &.{}));
+    try std.testing.expectError(error.InvalidArgument, initFromRawLogicalTypes(&.{}));
 
     var lt_any = try LogicalType.init(.any);
     defer lt_any.deinit();

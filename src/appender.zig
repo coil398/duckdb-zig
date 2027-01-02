@@ -7,55 +7,95 @@ const ErrorDetail = err_mod.ErrorDetail;
 const types = @import("types.zig");
 const LogicalType = types.LogicalType;
 const Value = types.Value;
-const DataChunk = @import("chunk.zig").DataChunk;
+const chunk_mod = @import("chunk.zig");
+const DataChunk = chunk_mod.DataChunk;
 
-fn captureAppenderError(raw: c.duckdb_appender, diag: ?*ErrorDetail) void {
+fn captureAppenderError(raw: c.duckdb_appender, diag: ?*ErrorDetail, fallback: []const u8) void {
     var err_data = c.duckdb_appender_error_data(raw);
-    _ = ErrorDetail.captureAndDestroyErrorData(diag, &err_data);
+    if (!ErrorDetail.captureAndDestroyErrorData(diag, &err_data)) {
+        ErrorDetail.setFallback(diag, .invalid, null, fallback);
+    } else if (diag) |out| {
+        if (out.slice().len == 0) out.set(out.error_type, fallback);
+    }
 }
 
-fn checkState(app: c.duckdb_appender, state: c.duckdb_state, err: Error, diag: ?*ErrorDetail) Error!void {
+fn checkState(
+    app: c.duckdb_appender,
+    state: c.duckdb_state,
+    err: Error,
+    diag: ?*ErrorDetail,
+    fallback: []const u8,
+) Error!void {
     if (state == c.DuckDBError) {
-        captureAppenderError(app, diag);
+        captureAppenderError(app, diag, fallback);
         return err;
     }
+}
+
+fn setClosedError(diag: ?*ErrorDetail) Error {
+    ErrorDetail.setFallback(diag, .invalid, null, "appender handle is closed");
+    return error.InvalidArgument;
+}
+
+/// Package-internal constructor targeting `(catalog, schema, table)` on a raw connection.
+/// When creation fails, captures error details into `diag` (with fallback) and destroys
+/// the handle DuckDB allocates on failure before returning.
+pub fn initRaw(
+    conn: c.duckdb_connection,
+    catalog: ?[:0]const u8,
+    schema: ?[:0]const u8,
+    table: [:0]const u8,
+    diag: ?*ErrorDetail,
+) Error!Appender {
+    if (conn == null) {
+        ErrorDetail.setFallback(diag, .invalid, null, "connection handle is null");
+        return error.InvalidArgument;
+    }
+    if (catalog) |s| {
+        c_internal.checkNoInteriorNul(s) catch {
+            ErrorDetail.setFallback(diag, .invalid, null, "catalog name contains interior NUL byte");
+            return error.InvalidArgument;
+        };
+    }
+    if (schema) |s| {
+        c_internal.checkNoInteriorNul(s) catch {
+            ErrorDetail.setFallback(diag, .invalid, null, "schema name contains interior NUL byte");
+            return error.InvalidArgument;
+        };
+    }
+    c_internal.checkNoInteriorNul(table) catch {
+        ErrorDetail.setFallback(diag, .invalid, null, "table name contains interior NUL byte");
+        return error.InvalidArgument;
+    };
+
+    var raw: c.duckdb_appender = null;
+    const state = c.duckdb_appender_create_ext(
+        conn,
+        if (catalog) |s| s.ptr else null,
+        if (schema) |s| s.ptr else null,
+        table.ptr,
+        &raw,
+    );
+    if (state == c.DuckDBError) {
+        if (raw != null) {
+            captureAppenderError(raw, diag, "duckdb_appender_create_ext failed");
+            _ = c.duckdb_appender_destroy(&raw);
+        } else {
+            ErrorDetail.setFallback(diag, .invalid, null, "duckdb_appender_create_ext failed");
+        }
+        return error.AppenderFailed;
+    }
+    if (raw == null) {
+        ErrorDetail.setFallback(diag, .invalid, null, "duckdb_appender_create_ext returned null appender");
+        return error.AppenderFailed;
+    }
+    return .{ .raw = raw };
 }
 
 /// Owning wrapper over `duckdb_appender` supporting both vectorized `DataChunk`
 /// bulk appends and the row-by-row DuckDB C appender API.
 pub const Appender = struct {
     raw: ?c.duckdb_appender,
-
-    /// Opens an appender targeting `(catalog, schema, table)` on a raw connection.
-    /// When creation fails, any error details are captured into `diag` and the
-    /// handle DuckDB allocates on failure is destroyed before returning.
-    pub fn initRaw(
-        conn: c.duckdb_connection,
-        catalog: ?[:0]const u8,
-        schema: ?[:0]const u8,
-        table: [:0]const u8,
-        diag: ?*ErrorDetail,
-    ) Error!Appender {
-        if (conn == null) return error.InvalidArgument;
-
-        var raw: c.duckdb_appender = null;
-        const state = c.duckdb_appender_create_ext(
-            conn,
-            if (catalog) |s| s.ptr else null,
-            if (schema) |s| s.ptr else null,
-            table.ptr,
-            &raw,
-        );
-        if (state == c.DuckDBError) {
-            if (raw != null) {
-                captureAppenderError(raw, diag);
-                _ = c.duckdb_appender_destroy(&raw);
-            }
-            return error.AppenderFailed;
-        }
-        if (raw == null) return error.AppenderFailed;
-        return .{ .raw = raw };
-    }
 
     /// Safety-net cleanup intended for `defer`. Call `close(diag)` explicitly
     /// before `deinit()` to observe final flush or constraint errors.
@@ -74,13 +114,21 @@ pub const Appender = struct {
             _ = c.duckdb_appender_destroy(&ptr);
             self.raw = null;
         }
-        try checkState(ptr, c.duckdb_appender_close(ptr), error.CloseFailed, diag);
+        try checkState(ptr, c.duckdb_appender_close(ptr), error.CloseFailed, diag, "duckdb_appender_close failed");
     }
 
     /// Flushes buffered rows to the target table.
+    /// Per DuckDB's C API contract, a failed flush invalidates all appender data
+    /// and destroys the underlying handle before returning `error.FlushFailed`.
+    /// Subsequent `flush`/`append*` calls return `error.InvalidArgument`; `close`/`deinit` become no-ops.
     pub fn flush(self: *Appender, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_appender_flush(ptr), error.FlushFailed, diag);
+        var ptr = self.raw orelse return setClosedError(diag);
+        if (c.duckdb_appender_flush(ptr) == c.DuckDBError) {
+            captureAppenderError(ptr, diag, "duckdb_appender_flush failed");
+            _ = c.duckdb_appender_destroy(&ptr);
+            self.raw = null;
+            return error.FlushFailed;
+        }
     }
 
     pub fn columnCount(self: *const Appender) usize {
@@ -97,13 +145,17 @@ pub const Appender = struct {
     }
 
     pub fn addColumn(self: *Appender, name: [:0]const u8, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_appender_add_column(ptr, name.ptr), error.AppenderFailed, diag);
+        const ptr = self.raw orelse return setClosedError(diag);
+        c_internal.checkNoInteriorNul(name) catch {
+            ErrorDetail.setFallback(diag, .invalid, null, "column name contains interior NUL byte");
+            return error.InvalidArgument;
+        };
+        try checkState(ptr, c.duckdb_appender_add_column(ptr, name.ptr), error.AppenderFailed, diag, "duckdb_appender_add_column failed");
     }
 
     pub fn clearColumns(self: *Appender, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_appender_clear_columns(ptr), error.AppenderFailed, diag);
+        const ptr = self.raw orelse return setClosedError(diag);
+        try checkState(ptr, c.duckdb_appender_clear_columns(ptr), error.AppenderFailed, diag, "duckdb_appender_clear_columns failed");
     }
 
     /// Allocates a `DataChunk` matching the appender's current runtime column schema.
@@ -130,112 +182,86 @@ pub const Appender = struct {
             fetched += 1;
         }
 
-        const raw_chunk = c.duckdb_create_data_chunk(raw_types.ptr, raw_types.len);
-        if (raw_chunk == null) return error.OutOfMemory;
-        return DataChunk.fromOwnedRaw(raw_chunk);
+        return chunk_mod.initFromRawLogicalTypes(raw_types);
     }
 
     /// Appends a `DataChunk` to the table.
     /// DuckDB does not reset `chunk`; callers must call `chunk.reset()` before reusing it.
     pub fn appendChunk(self: *Appender, chunk: *const DataChunk, diag: ?*ErrorDetail) Error!void {
-        const app = self.raw orelse return error.InvalidArgument;
-        const chunk_raw = chunk.raw orelse return error.InvalidArgument;
-        try checkState(app, c.duckdb_append_data_chunk(app, chunk_raw), error.AppenderFailed, diag);
+        const app = self.raw orelse return setClosedError(diag);
+        const chunk_raw = chunk.raw orelse {
+            ErrorDetail.setFallback(diag, .invalid, null, "data chunk handle is closed");
+            return error.InvalidArgument;
+        };
+        try checkState(app, c.duckdb_append_data_chunk(app, chunk_raw), error.AppenderFailed, diag, "duckdb_append_data_chunk failed");
     }
 
     pub fn beginRow(self: *Appender, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_appender_begin_row(ptr), error.AppenderFailed, diag);
+        return self.appendNoArg(c.duckdb_appender_begin_row, diag, "duckdb_appender_begin_row failed");
     }
 
     pub fn endRow(self: *Appender, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_appender_end_row(ptr), error.AppenderFailed, diag);
+        return self.appendNoArg(c.duckdb_appender_end_row, diag, "duckdb_appender_end_row failed");
     }
 
     pub fn appendNull(self: *Appender, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_null(ptr), error.AppenderFailed, diag);
+        return self.appendNoArg(c.duckdb_append_null, diag, "duckdb_append_null failed");
     }
 
     pub fn appendDefault(self: *Appender, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_default(ptr), error.AppenderFailed, diag);
+        return self.appendNoArg(c.duckdb_append_default, diag, "duckdb_append_default failed");
     }
 
     pub fn appendBool(self: *Appender, value: bool, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_bool(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_bool, value, diag, "duckdb_append_bool failed");
     }
 
     pub fn appendInt8(self: *Appender, value: i8, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_int8(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_int8, value, diag, "duckdb_append_int8 failed");
     }
 
     pub fn appendInt16(self: *Appender, value: i16, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_int16(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_int16, value, diag, "duckdb_append_int16 failed");
     }
 
     pub fn appendInt32(self: *Appender, value: i32, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_int32(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_int32, value, diag, "duckdb_append_int32 failed");
     }
 
     pub fn appendInt64(self: *Appender, value: i64, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_int64(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_int64, value, diag, "duckdb_append_int64 failed");
     }
 
     pub fn appendUInt8(self: *Appender, value: u8, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_uint8(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_uint8, value, diag, "duckdb_append_uint8 failed");
     }
 
     pub fn appendUInt16(self: *Appender, value: u16, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_uint16(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_uint16, value, diag, "duckdb_append_uint16 failed");
     }
 
     pub fn appendUInt32(self: *Appender, value: u32, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_uint32(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_uint32, value, diag, "duckdb_append_uint32 failed");
     }
 
     pub fn appendUInt64(self: *Appender, value: u64, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_uint64(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_uint64, value, diag, "duckdb_append_uint64 failed");
     }
 
     pub fn appendFloat32(self: *Appender, value: f32, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_float(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_float, value, diag, "duckdb_append_float failed");
     }
 
     pub fn appendFloat64(self: *Appender, value: f64, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(ptr, c.duckdb_append_double(ptr, value), error.AppenderFailed, diag);
+        return self.appendScalar(c.duckdb_append_double, value, diag, "duckdb_append_double failed");
     }
 
     pub fn appendString(self: *Appender, bytes: []const u8, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(
-            ptr,
-            c.duckdb_append_varchar_length(ptr, c_internal.emptySafePtr(bytes), bytes.len),
-            error.AppenderFailed,
-            diag,
-        );
+        return self.appendBytes(c.duckdb_append_varchar_length, bytes, diag, "duckdb_append_varchar_length failed");
     }
 
     pub fn appendBlob(self: *Appender, bytes: []const u8, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
-        try checkState(
-            ptr,
-            c.duckdb_append_blob(ptr, c_internal.emptySafePtr(bytes), bytes.len),
-            error.AppenderFailed,
-            diag,
-        );
+        return self.appendBytes(c.duckdb_append_blob, bytes, diag, "duckdb_append_blob failed");
     }
 
     pub fn appendValue(self: *Appender, value: Value, diag: ?*ErrorDetail) Error!void {
@@ -256,80 +282,87 @@ pub const Appender = struct {
             .blob => |v| self.appendBlob(v, diag),
         };
     }
-};
 
-const TestSession = struct {
-    db: c.duckdb_database = null,
-    conn: c.duckdb_connection = null,
-
-    fn open() !TestSession {
-        var session: TestSession = .{};
-        if (c.duckdb_open(null, &session.db) == c.DuckDBError) {
-            if (session.db != null) c.duckdb_close(&session.db);
-            return error.OpenFailed;
-        }
-        errdefer c.duckdb_close(&session.db);
-
-        if (c.duckdb_connect(session.db, &session.conn) == c.DuckDBError) {
-            if (session.conn != null) c.duckdb_disconnect(&session.conn);
-            return error.ConnectFailed;
-        }
-        return session;
+    inline fn appendNoArg(
+        self: *Appender,
+        comptime c_fn: anytype,
+        diag: ?*ErrorDetail,
+        fallback: []const u8,
+    ) Error!void {
+        const ptr = self.raw orelse return setClosedError(diag);
+        try checkState(ptr, c_fn(ptr), error.AppenderFailed, diag, fallback);
     }
 
-    fn deinit(self: *TestSession) void {
-        if (self.conn != null) c.duckdb_disconnect(&self.conn);
-        if (self.db != null) c.duckdb_close(&self.db);
+    inline fn appendScalar(
+        self: *Appender,
+        comptime c_fn: anytype,
+        value: anytype,
+        diag: ?*ErrorDetail,
+        fallback: []const u8,
+    ) Error!void {
+        const ptr = self.raw orelse return setClosedError(diag);
+        try checkState(ptr, c_fn(ptr, value), error.AppenderFailed, diag, fallback);
     }
 
-    fn exec(self: *const TestSession, sql: [:0]const u8) !void {
-        var res: c.duckdb_result = undefined;
-        defer c.duckdb_destroy_result(&res);
-        if (c.duckdb_query(self.conn, sql.ptr, &res) == c.DuckDBError) {
-            return error.QueryFailed;
-        }
-    }
-
-    fn query(self: *const TestSession, sql: [:0]const u8) !c.duckdb_result {
-        var res: c.duckdb_result = undefined;
-        if (c.duckdb_query(self.conn, sql.ptr, &res) == c.DuckDBError) {
-            c.duckdb_destroy_result(&res);
-            return error.QueryFailed;
-        }
-        return res;
-    }
-
-    fn fetchChunk(res: *c.duckdb_result) !?DataChunk {
-        const raw_chunk = c.duckdb_fetch_chunk(res.*);
-        if (raw_chunk == null) {
-            if (c.duckdb_result_error(res) != null) return error.QueryFailed;
-            return null;
-        }
-        return DataChunk.fromOwnedRaw(raw_chunk);
-    }
-
-    fn queryScalarI64(self: *const TestSession, sql: [:0]const u8) !i64 {
-        var res = try self.query(sql);
-        defer c.duckdb_destroy_result(&res);
-        var chunk = (try fetchChunk(&res)) orelse return error.QueryFailed;
-        defer chunk.deinit();
-        try std.testing.expectEqual(@as(usize, 1), chunk.size());
-        return (try (try chunk.vector(0)).getScalar(i64, 0)).?;
+    inline fn appendBytes(
+        self: *Appender,
+        comptime c_fn: anytype,
+        bytes: []const u8,
+        diag: ?*ErrorDetail,
+        fallback: []const u8,
+    ) Error!void {
+        const ptr = self.raw orelse return setClosedError(diag);
+        try checkState(
+            ptr,
+            c_fn(ptr, c_internal.emptySafePtr(bytes), bytes.len),
+            error.AppenderFailed,
+            diag,
+            fallback,
+        );
     }
 };
 
-test "Appender.initRaw captures error and cleans up handle for missing table" {
+const TestSession = @import("test_support.zig").TestSession;
+
+test "appender.initRaw captures error, rejects interior NUL, and cleans up handle" {
     var session = try TestSession.open();
     defer session.deinit();
 
     var diag: ErrorDetail = .empty;
+    diag.set(.constraint, "stale");
     try std.testing.expectError(
         error.InvalidArgument,
-        Appender.initRaw(null, null, null, "t", &diag),
+        initRaw(null, null, null, "t", &diag),
     );
+    try std.testing.expectEqual(err_mod.ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.InvalidArgument,
+        initRaw(session.conn, "cat\x00x", null, "t", &diag),
+    );
+    try std.testing.expectEqual(err_mod.ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.InvalidArgument,
+        initRaw(session.conn, null, "sch\x00x", "t", &diag),
+    );
+    try std.testing.expectEqual(err_mod.ErrorType.invalid, diag.error_type);
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.InvalidArgument,
+        initRaw(session.conn, null, null, "tab\x00x", &diag),
+    );
+    try std.testing.expectEqual(err_mod.ErrorType.invalid, diag.error_type);
+
+    diag.set(.constraint, "stale");
     try std.testing.expectError(
         error.AppenderFailed,
-        Appender.initRaw(session.conn, null, null, "missing_table", &diag),
+        initRaw(session.conn, null, null, "missing_table", &diag),
     );
     try std.testing.expect(diag.hasError());
     try std.testing.expect(diag.slice().len > 0);
@@ -350,7 +383,7 @@ test "Appender.createDataChunk bulk appends multi-chunk and partial trailing row
     );
 
     var diag: ErrorDetail = .empty;
-    var app = try Appender.initRaw(session.conn, null, null, "bulk_t", &diag);
+    var app = try initRaw(session.conn, null, null, "bulk_t", &diag);
     defer app.deinit();
 
     try std.testing.expectEqual(@as(usize, 5), app.columnCount());
@@ -363,7 +396,7 @@ test "Appender.createDataChunk bulk appends multi-chunk and partial trailing row
     defer chunk.deinit();
 
     const cap = chunk.capacity();
-    const total_rows: usize = cap + 52; // 2100 = 2048 + 52
+    const total_rows: usize = cap + 52;
     const long_ascii: [64]u8 = @splat('z');
     const long_jp = "東京都渋谷区でDuckDBのテストデータ";
 
@@ -417,7 +450,7 @@ test "Appender.createDataChunk bulk appends multi-chunk and partial trailing row
     try std.testing.expectEqual(@as(i64, 210), try session.queryScalarI64("SELECT COUNT(*) FROM bulk_t WHERE label IS NULL"));
     try std.testing.expectEqual(@as(i64, 210), try session.queryScalarI64("SELECT COUNT(*) FROM bulk_t WHERE payload IS NULL"));
 
-    var res = try session.query(
+    var res = try session.queryResult(
         "SELECT flag, id, label, payload FROM bulk_t WHERE id IN (0, 5, 2049, 2099) ORDER BY id",
     );
     defer c.duckdb_destroy_result(&res);
@@ -446,7 +479,7 @@ test "Appender.createDataChunk bulk appends multi-chunk and partial trailing row
     try std.testing.expectEqualStrings(&long_ascii, (try o_label.getString(3)).?);
 }
 
-test "Appender.addColumn and clearColumns support partial column appends" {
+test "Appender.addColumn and clearColumns support partial column appends and reject interior NUL" {
     var session = try TestSession.open();
     defer session.deinit();
     try session.exec(
@@ -458,8 +491,13 @@ test "Appender.addColumn and clearColumns support partial column appends" {
     );
 
     var diag: ErrorDetail = .empty;
-    var app = try Appender.initRaw(session.conn, null, null, "partial_t", &diag);
+    var app = try initRaw(session.conn, null, null, "partial_t", &diag);
     defer app.deinit();
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.InvalidArgument, app.addColumn("id\x00extra", &diag));
+    try std.testing.expectEqual(err_mod.ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
 
     try app.addColumn("id", &diag);
     try std.testing.expectEqual(@as(usize, 1), app.columnCount());
@@ -483,7 +521,7 @@ test "Appender.addColumn and clearColumns support partial column appends" {
 
     try app.close(&diag);
 
-    var res = try session.query("SELECT id, note, tag FROM partial_t ORDER BY id");
+    var res = try session.queryResult("SELECT id, note, tag FROM partial_t ORDER BY id");
     defer c.duckdb_destroy_result(&res);
     var out = (try TestSession.fetchChunk(&res)).?;
     defer out.deinit();
@@ -524,12 +562,11 @@ test "Appender row-by-row API appends all scalar types, strings, blobs, NULL, de
     );
 
     var diag: ErrorDetail = .empty;
-    var app = try Appender.initRaw(session.conn, null, null, "row_t", &diag);
+    var app = try initRaw(session.conn, null, null, "row_t", &diag);
     defer app.deinit();
 
     const long_jp = "日本語の長い文字列テストでDuckDBアペンダーを確認";
 
-    // Row 0: typed append* methods with long Japanese UTF-8 and binary blob.
     try app.beginRow(&diag);
     try app.appendBool(true, &diag);
     try app.appendInt8(-8, &diag);
@@ -546,7 +583,6 @@ test "Appender row-by-row API appends all scalar types, strings, blobs, NULL, de
     try app.appendBlob("\x00\x01\xfe\xff", &diag);
     try app.endRow(&diag);
 
-    // Row 1: empty string/blob, default, and NULL.
     try app.beginRow(&diag);
     try app.appendValue(.{ .boolean = false }, &diag);
     try app.appendValue(.{ .int8 = 1 }, &diag);
@@ -563,14 +599,12 @@ test "Appender row-by-row API appends all scalar types, strings, blobs, NULL, de
     try app.appendBlob("", &diag);
     try app.endRow(&diag);
 
-    // Row 2: appendDefault and appendNull.
     try app.beginRow(&diag);
     for (0..11) |_| try app.appendNull(&diag);
     try app.appendDefault(&diag);
     try app.appendNull(&diag);
     try app.endRow(&diag);
 
-    // Row 3: short UTF-8 string via appendValue.
     try app.beginRow(&diag);
     for (0..11) |_| try app.appendValue(.null_val, &diag);
     try app.appendValue(.{ .varchar = "東京" }, &diag);
@@ -581,7 +615,7 @@ test "Appender row-by-row API appends all scalar types, strings, blobs, NULL, de
 
     try std.testing.expectEqual(@as(i64, 4), try session.queryScalarI64("SELECT COUNT(*) FROM row_t"));
 
-    var res = try session.query("SELECT c_bool, c_i64, c_u64, c_f64, c_str, c_blob FROM row_t");
+    var res = try session.queryResult("SELECT c_bool, c_i64, c_u64, c_f64, c_str, c_blob FROM row_t");
     defer c.duckdb_destroy_result(&res);
     var out = (try TestSession.fetchChunk(&res)).?;
     defer out.deinit();
@@ -612,13 +646,13 @@ test "Appender row-by-row API appends all scalar types, strings, blobs, NULL, de
     try std.testing.expectEqualSlices(u8, "ab\x00cd", (try o_blob.getBlob(3)).?);
 }
 
-test "Appender constraint violation populates ErrorDetail on flush or close" {
+test "Appender failed flush overwrites stale diag, invalidates handle, and makes close/deinit no-ops" {
     var session = try TestSession.open();
     defer session.deinit();
     try session.exec("CREATE TABLE pk_t (id BIGINT PRIMARY KEY)");
 
     var diag: ErrorDetail = .empty;
-    var app = try Appender.initRaw(session.conn, null, null, "pk_t", &diag);
+    var app = try initRaw(session.conn, null, null, "pk_t", &diag);
     defer app.deinit();
 
     try app.beginRow(&diag);
@@ -629,21 +663,21 @@ test "Appender constraint violation populates ErrorDetail on flush or close" {
     try app.appendInt64(1, &diag);
     try app.endRow(&diag);
 
-    var saw_err = false;
-    if (app.flush(&diag)) |_| {
-        if (app.close(&diag)) |_| {} else |e| {
-            try std.testing.expectEqual(error.CloseFailed, e);
-            saw_err = true;
-        }
-    } else |e| {
-        try std.testing.expectEqual(error.FlushFailed, e);
-        saw_err = true;
-    }
+    diag.set(.settings, "stale before flush");
+    try std.testing.expectError(error.FlushFailed, app.flush(&diag));
 
-    try std.testing.expect(saw_err);
     try std.testing.expect(diag.hasError());
     try std.testing.expect(diag.slice().len > 0);
     try std.testing.expectEqual(err_mod.ErrorType.constraint, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale before flush", diag.slice()));
+
+    // Handle must be destroyed and invalidated after failed flush.
+    try std.testing.expect(app.raw == null);
+    try std.testing.expectEqual(@as(usize, 0), app.columnCount());
+    try std.testing.expectError(error.InvalidArgument, app.flush(&diag));
+    try std.testing.expectError(error.InvalidArgument, app.appendInt64(2, &diag));
+    try app.close(&diag);
+    app.deinit();
 }
 
 test "Appender close and deinit are idempotent" {
@@ -652,7 +686,7 @@ test "Appender close and deinit are idempotent" {
     try session.exec("CREATE TABLE idem_t (id BIGINT)");
 
     var diag: ErrorDetail = .empty;
-    var app = try Appender.initRaw(session.conn, null, null, "idem_t", &diag);
+    var app = try initRaw(session.conn, null, null, "idem_t", &diag);
     defer app.deinit();
 
     try app.close(&diag);

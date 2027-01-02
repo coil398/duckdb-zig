@@ -17,8 +17,11 @@
 - `-Dduckdb-dir=<path>`: `duckdb.h` と `libduckdb.so` の両方を含むディレクトリを指定
 - `-Dduckdb-include-dir=<path>`: `duckdb.h` を含むディレクトリのみ上書き
 - `-Dduckdb-lib-dir=<path>`: `libduckdb.so` を含むディレクトリのみ上書き
+- `-Dbuild-rpath=<bool>`: 解決した `libduckdb.so` ディレクトリを `duckdb` モジュールの RPATH へ埋め込むか（既定 `true`。配布パッケージ等で実行時 RPATH を外す場合は `-Dbuild-rpath=false`）
 
-`x86_64-linux-gnu` 以外をターゲットに指定する場合は、`-Dduckdb-dir` または `-Dduckdb-include-dir` と `-Dduckdb-lib-dir` の両方を指定してください。指定しない場合は `install` / `test` / `example` / `bench` の各ステップがエラーで停止します。
+他パッケージから依存として参照する場合、本パッケージは `namedLazyPath` として `"libduckdb.so"` / `"duckdb.h"` / `"duckdb-lib-dir"` / `"duckdb-include-dir"` を公開します（例: `b.addInstallLibFile(dep.namedLazyPath("libduckdb.so"), "libduckdb.so")`）。また、`test` / `example` / `bench` ステップと `wide_table` / `bulk_vs_row` 成果物はルートパッケージとしてビルドしたときのみ定義されます。
+
+`x86_64-linux-gnu` 以外をターゲットに指定する場合は、`-Dduckdb-dir` または `-Dduckdb-include-dir` と `-Dduckdb-lib-dir` の両方を指定してください。指定しない場合は `install`（およびルートビルド時の `test` / `example` / `bench`）の各ステップがエラーで停止します。
 
 ### コマンド
 
@@ -153,6 +156,22 @@ pub fn example(gpa: std.mem.Allocator, metric_cols: usize, total_rows: usize) !v
 }
 ```
 
+## モジュール構成
+
+`src/` 内の各モジュールは循環のない依存順（DAG）で責務を分離しています。
+
+- `src/c.zig`: DuckDB C API のインポート、ABI 静的検証、メモ化済み `vectorSize()`、C 文字列境界の NUL 検査（`checkNoInteriorNul`）
+- `src/error.zig`: `Error` / `ErrorType` / 固定長 `ErrorDetail`（UTF-8 境界安全な切り詰め、`setFallback`、エラー経路での上書き）
+- `src/types.zig`: `TypeId` / `LogicalType` / `Value` / `ReturnType` / `StatementType`
+- `src/validity.zig`: `ValidityMask` ビット操作ラッパー
+- `src/vector.zig`: `Vector` 非所有ビュー（不変メタデータ `type_id` / `capacity` のみキャッシュ、厳密な `getScalar` と可逆な拡大型読取 `getScalarWidened`）
+- `src/chunk.zig`: `DataChunk` および共有コンストラクタ（`initFromRawLogicalTypes`）
+- `src/result.zig`: `duckdb_fetch_chunk` ベースの `Result`
+- `src/statement.zig`: 1-based パラメータ対応の `Statement`
+- `src/appender.zig`: `DataChunk` 一括書込と行ごと書込の両対応 `Appender`
+- `src/database.zig`: `Config` / `Database` / `Connection`
+- `src/sql.zig`: DDL や `COPY ... TO` 向けの低レベル SQL 字句エスケープおよび C 文字列境界ヘルパー（`writeQuotedLiteral` / `writeQuotedIdentifier` / `quoteLiteral` / `quoteIdentifier` / `dupeZ`、いずれも内部 NUL バイトを拒否）
+
 ## 対応範囲と非対応（Non-Goals）
 
 ### 対応
@@ -162,6 +181,9 @@ pub fn example(gpa: std.mem.Allocator, metric_cols: usize, total_rows: usize) !v
 - 基本型: `BOOLEAN`, `TINYINT`〜`BIGINT`, `UTINYINT`〜`UBIGINT`, `FLOAT`, `DOUBLE`, `VARCHAR`, `BLOB`, `NULL`
 - `duckdb_fetch_chunk` によるチャンク単位の結果読取（`Result.fetchChunk`）
 - `DataChunk` / `Vector` / `ValidityMask` によるゼロコピー列バッチ書込（`Appender.createDataChunk` / `appendChunk`）と行ごと `Appender`（`beginRow` / `append*` / `endRow`）
+- 厳密型チェックの `Vector.getScalar` に加え、カテゴリを保った可逆な拡大型読取 `Vector.getScalarWidened`（`i8→i16→i32→i64`, `u8→u16→u32→u64`, `f32→f64`。縮小や整数→浮動小数は `error.TypeMismatch`）
+- C 文字列引数（SQL、パス、設定名・値、catalog/schema/table/column 名、`sql.*`）の内部 NUL バイト検査（長さ指定の `bindString` / `appendString` / `bindBlob` / `appendBlob` と `Vector` の文字列・BLOB 書込は内部 NUL を許容）
+- 低レベル SQL 字句エスケープ（`sql.writeQuotedLiteral` / `writeQuotedIdentifier` / `quoteLiteral` / `quoteIdentifier` / `dupeZ`）
 - 固定バッファによる診断情報（`ErrorDetail`）
 
 ### 非対象（Non-Goals）
@@ -188,6 +210,7 @@ pub fn example(gpa: std.mem.Allocator, metric_cols: usize, total_rows: usize) !v
 | `Appender` | `duckdb_appender` | `close(diag)` + `deinit()`（ともにべき等） |
 
 - `Appender.deinit()` は `defer` 用の安全網であり、破棄時に最終フラッシュ・制約エラーを返せません。必ず先に `try appender.close(&diag)` を呼んでフラッシュ・制約違反エラー（`error.CloseFailed` + `ErrorDetail`）を観測してください。
+- `Appender.flush(&diag)` が `error.FlushFailed` を返した場合、DuckDB C API の契約に従いエラー詳細を `diag` に記録した直後に内部ハンドルを破棄・無効化します。以降の `flush` / `append*` は `error.InvalidArgument` を返し、`close` / `deinit` は安全な no-op になります。
 - `Statement.paramName(gpa, idx)` が返す `[]u8` は呼び出し側の `gpa` で複製された所有スライスです。呼び出し側が `gpa.free()` します。
 
 ### 非所有ビューと借用寿命
@@ -201,8 +224,9 @@ pub fn example(gpa: std.mem.Allocator, metric_cols: usize, total_rows: usize) !v
 
 - 固定長 `2048` バイトのインラインバッファ（`buf: [2048]u8`, `len: usize`, `truncated: bool`, `error_type: ErrorType`）を持つ出力引数です。
 - `Allocator` を必要とせず、C API のエラー記録中に `OutOfMemory` が起きません。
-- `2048` バイトを超えるメッセージは先頭 2048 バイトに切り詰められ、`truncated` が `true` になります。
-- 同じ `diag` 変数を再利用する場合は `diag.reset()` で初期化できます。
+- `2048` バイトを超えるメッセージは、有効なマルチバイト UTF-8 コードポイントの途中で切断されない位置（不正なバイト列では `2048` バイト位置）に切り詰められ、`truncated` が `true` になります。
+- 失敗経路では `diag` が常に最新のエラー内容（またはフォールバック文言）で上書きされるため、成功経路で `reset()` を呼ばなくても古い診断が残りません。
+- 同じ `diag` 変数を明示的に初期化したい場合は `diag.reset()` を使えます。
 
 ### インデックス規約
 

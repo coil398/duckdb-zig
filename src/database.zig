@@ -1,11 +1,15 @@
 const std = @import("std");
-const c = @import("c.zig").c;
+const c_internal = @import("c.zig");
+const c = c_internal.c;
 const err = @import("error.zig");
 const Error = err.Error;
+const ErrorType = err.ErrorType;
 const ErrorDetail = err.ErrorDetail;
 const Result = @import("result.zig").Result;
-const Statement = @import("statement.zig").Statement;
-const Appender = @import("appender.zig").Appender;
+const statement = @import("statement.zig");
+const Statement = statement.Statement;
+const appender_mod = @import("appender.zig");
+const Appender = appender_mod.Appender;
 
 /// Owning wrapper over `duckdb_config` used when opening a `Database`.
 pub const Config = struct {
@@ -21,11 +25,20 @@ pub const Config = struct {
     }
 
     pub fn set(self: *Config, name: [:0]const u8, value: [:0]const u8, diag: ?*ErrorDetail) Error!void {
-        const ptr = self.raw orelse return error.InvalidArgument;
+        const ptr = self.raw orelse {
+            ErrorDetail.setFallback(diag, .invalid, null, "config handle is closed");
+            return error.InvalidArgument;
+        };
+        c_internal.checkNoInteriorNul(name) catch {
+            ErrorDetail.setFallback(diag, .invalid, null, "config name contains interior NUL byte");
+            return error.InvalidArgument;
+        };
+        c_internal.checkNoInteriorNul(value) catch {
+            ErrorDetail.setFallback(diag, .invalid, null, "config value contains interior NUL byte");
+            return error.InvalidArgument;
+        };
         if (c.duckdb_set_config(ptr, name.ptr, value.ptr) == c.DuckDBError) {
-            if (diag) |out| {
-                out.set(.settings, "duckdb_set_config failed");
-            }
+            ErrorDetail.setFallback(diag, .settings, null, "duckdb_set_config failed");
             return error.ConfigFailed;
         }
     }
@@ -45,7 +58,16 @@ pub const Database = struct {
     pub fn open(path: ?[:0]const u8, config: ?*const Config, diag: ?*ErrorDetail) Error!Database {
         var c_cfg: c.duckdb_config = null;
         if (config) |cfg| {
-            c_cfg = cfg.raw orelse return error.InvalidArgument;
+            c_cfg = cfg.raw orelse {
+                ErrorDetail.setFallback(diag, .invalid, null, "config handle is closed");
+                return error.InvalidArgument;
+            };
+        }
+        if (path) |p| {
+            c_internal.checkNoInteriorNul(p) catch {
+                ErrorDetail.setFallback(diag, .invalid, null, "database path contains interior NUL byte");
+                return error.InvalidArgument;
+            };
         }
 
         const c_path: [*c]const u8 = if (path) |p| p.ptr else null;
@@ -54,24 +76,14 @@ pub const Database = struct {
         defer if (err_msg != null) c.duckdb_free(@ptrCast(err_msg));
 
         if (c.duckdb_open_ext(c_path, &raw, c_cfg, &err_msg) == c.DuckDBError) {
-            if (diag) |out| {
-                if (err_msg != null) {
-                    const span = std.mem.span(@as([*:0]const u8, @ptrCast(err_msg)));
-                    if (span.len > 0) {
-                        out.set(.invalid, span);
-                    } else {
-                        out.set(.invalid, "duckdb_open_ext failed");
-                    }
-                } else {
-                    out.set(.invalid, "duckdb_open_ext failed");
-                }
-            }
+            const msg_z: ?[*:0]const u8 = if (err_msg != null) @ptrCast(err_msg) else null;
+            ErrorDetail.setFallback(diag, .invalid, msg_z, "duckdb_open_ext failed");
             if (raw != null) c.duckdb_close(&raw);
             return error.OpenFailed;
         }
 
         if (raw == null) {
-            if (diag) |out| out.set(.invalid, "duckdb_open_ext returned null database");
+            ErrorDetail.setFallback(diag, .invalid, null, "duckdb_open_ext returned null database");
             return error.OpenFailed;
         }
 
@@ -90,15 +102,18 @@ pub const Database = struct {
     }
 
     pub fn connect(self: *Database, diag: ?*ErrorDetail) Error!Connection {
-        const db = self.raw orelse return error.InvalidArgument;
+        const db = self.raw orelse {
+            ErrorDetail.setFallback(diag, .invalid, null, "database handle is closed");
+            return error.InvalidArgument;
+        };
         var conn: c.duckdb_connection = null;
         if (c.duckdb_connect(db, &conn) == c.DuckDBError) {
             if (conn != null) c.duckdb_disconnect(&conn);
-            if (diag) |out| out.set(.connection, "duckdb_connect failed");
+            ErrorDetail.setFallback(diag, .connection, null, "duckdb_connect failed");
             return error.ConnectFailed;
         }
         if (conn == null) {
-            if (diag) |out| out.set(.connection, "duckdb_connect returned null connection");
+            ErrorDetail.setFallback(diag, .connection, null, "duckdb_connect returned null connection");
             return error.ConnectFailed;
         }
         return .{ .raw = conn };
@@ -117,14 +132,23 @@ pub const Connection = struct {
     }
 
     pub fn query(self: *Connection, sql: [:0]const u8, diag: ?*ErrorDetail) Error!Result {
-        const conn = self.raw orelse return error.InvalidArgument;
+        const conn = self.raw orelse {
+            ErrorDetail.setFallback(diag, .invalid, null, "connection handle is closed");
+            return error.InvalidArgument;
+        };
+        c_internal.checkNoInteriorNul(sql) catch {
+            ErrorDetail.setFallback(diag, .invalid, null, "SQL contains interior NUL byte");
+            return error.InvalidArgument;
+        };
         var res = std.mem.zeroes(c.duckdb_result);
         if (c.duckdb_query(conn, sql.ptr, &res) == c.DuckDBError) {
             defer c.duckdb_destroy_result(&res);
-            ErrorDetail.captureResult(diag, &res);
-            if (diag) |out| {
-                if (!out.hasError()) out.set(.invalid, "duckdb_query failed");
-            }
+            ErrorDetail.setFallback(
+                diag,
+                ErrorType.fromRaw(c.duckdb_result_error_type(&res)),
+                c.duckdb_result_error(&res),
+                "duckdb_query failed",
+            );
             return error.QueryFailed;
         }
         return Result.fromOwnedRaw(res);
@@ -137,8 +161,11 @@ pub const Connection = struct {
     }
 
     pub fn prepare(self: *Connection, sql: [:0]const u8, diag: ?*ErrorDetail) Error!Statement {
-        const conn = self.raw orelse return error.InvalidArgument;
-        return Statement.initRaw(conn, sql, diag);
+        const conn = self.raw orelse {
+            ErrorDetail.setFallback(diag, .invalid, null, "connection handle is closed");
+            return error.InvalidArgument;
+        };
+        return statement.initRaw(conn, sql, diag);
     }
 
     pub fn appender(
@@ -148,8 +175,11 @@ pub const Connection = struct {
         table: [:0]const u8,
         diag: ?*ErrorDetail,
     ) Error!Appender {
-        const conn = self.raw orelse return error.InvalidArgument;
-        return Appender.initRaw(conn, catalog, schema, table, diag);
+        const conn = self.raw orelse {
+            ErrorDetail.setFallback(diag, .invalid, null, "connection handle is closed");
+            return error.InvalidArgument;
+        };
+        return appender_mod.initRaw(conn, catalog, schema, table, diag);
     }
 
     pub fn tableAppender(self: *Connection, table: [:0]const u8, diag: ?*ErrorDetail) Error!Appender {
@@ -157,7 +187,7 @@ pub const Connection = struct {
     }
 };
 
-test "Config valid option, invalid option ErrorDetail, idempotent deinit, and post-deinit rejection" {
+test "Config valid option, invalid option ErrorDetail, interior NUL rejection, and post-deinit rejection" {
     var cfg = try Config.init();
     defer cfg.deinit();
 
@@ -178,11 +208,18 @@ test "Config valid option, invalid option ErrorDetail, idempotent deinit, and po
         try std.testing.expectEqual(@as(?i64, 2), try (try chunk.vector(0)).getScalar(i64, 0));
     }
 
-    // DuckDB 2.0 accepts unknown option names as deferred extension settings in
-    // duckdb_set_config, while invalid values for known options fail immediately.
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.InvalidArgument, cfg.set("thr\x00eads", "1", &diag));
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.InvalidArgument, cfg.set("threads", "1\x002", &diag));
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+
     try std.testing.expectError(error.ConfigFailed, cfg.set("threads", "not_a_number", &diag));
     try std.testing.expect(diag.hasError());
-    try std.testing.expectEqual(err.ErrorType.settings, diag.error_type);
+    try std.testing.expectEqual(ErrorType.settings, diag.error_type);
     try std.testing.expect(diag.slice().len > 0);
 
     cfg.deinit();
@@ -236,8 +273,16 @@ test "Database file-backed persistence round-trip via std.testing.tmpDir" {
     }
 }
 
-test "Database.open invalid path populates ErrorDetail" {
+test "Database.open invalid path populates ErrorDetail and rejects interior NUL" {
     var diag: ErrorDetail = .empty;
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.InvalidArgument,
+        Database.open("/tmp/bad\x00path.duckdb", null, &diag),
+    );
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
     try std.testing.expectError(
         error.OpenFailed,
         Database.open("/nonexistent_duckdb_zig_dir/missing/test.duckdb", null, &diag),
@@ -246,7 +291,7 @@ test "Database.open invalid path populates ErrorDetail" {
     try std.testing.expect(diag.slice().len > 0);
 }
 
-test "Connection exec, query, prepare, tableAppender, syntax error ErrorDetail, and post-deinit guards" {
+test "Connection exec, query, prepare, tableAppender, interior NUL rejection, and post-deinit guards" {
     var diag: ErrorDetail = .empty;
     var db = try Database.openInMemory(null, &diag);
     defer db.deinit();
@@ -289,11 +334,20 @@ test "Connection exec, query, prepare, tableAppender, syntax error ErrorDetail, 
         try std.testing.expectEqualStrings("appender", (try names.getString(2)).?);
     }
 
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.InvalidArgument, conn.query("SELECT 1\x00SELECT 2", &diag));
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    try std.testing.expectError(error.InvalidArgument, conn.exec("SELECT 1\x00", &diag));
+    try std.testing.expectError(error.InvalidArgument, conn.prepare("SELECT $1\x00", &diag));
+    try std.testing.expectError(error.InvalidArgument, conn.tableAppender("items\x00x", &diag));
+
     diag.reset();
     try std.testing.expectError(error.QueryFailed, conn.query("SELEC * FROM broken", &diag));
     try std.testing.expect(diag.hasError());
     try std.testing.expect(diag.slice().len > 0);
-    try std.testing.expectEqual(err.ErrorType.parser, diag.error_type);
+    try std.testing.expectEqual(ErrorType.parser, diag.error_type);
 
     conn.deinit();
     conn.deinit();

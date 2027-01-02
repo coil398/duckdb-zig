@@ -3,42 +3,42 @@ const c_internal = @import("c.zig");
 const c = c_internal.c;
 const err = @import("error.zig");
 const Error = err.Error;
+const ErrorType = err.ErrorType;
 const ErrorDetail = err.ErrorDetail;
 const types = @import("types.zig");
 const TypeId = types.TypeId;
 const Value = types.Value;
 const Result = @import("result.zig").Result;
 
+/// Package-internal constructor over a raw `duckdb_connection`.
+pub fn initRaw(conn: c.duckdb_connection, sql: [:0]const u8, diag: ?*ErrorDetail) Error!Statement {
+    if (conn == null) {
+        ErrorDetail.setFallback(diag, .invalid, null, "connection handle is null");
+        return error.InvalidArgument;
+    }
+    c_internal.checkNoInteriorNul(sql) catch {
+        ErrorDetail.setFallback(diag, .invalid, null, "SQL contains interior NUL byte");
+        return error.InvalidArgument;
+    };
+
+    var stmt: c.duckdb_prepared_statement = null;
+    if (c.duckdb_prepare(conn, sql.ptr, &stmt) == c.DuckDBError) {
+        defer if (stmt != null) c.duckdb_destroy_prepare(&stmt);
+        const raw_err: ?[*:0]const u8 = if (stmt != null) c.duckdb_prepare_error(stmt) else null;
+        ErrorDetail.setFallback(diag, .invalid, raw_err, "duckdb_prepare failed");
+        return error.PrepareFailed;
+    }
+    if (stmt == null) {
+        ErrorDetail.setFallback(diag, .invalid, null, "duckdb_prepare returned null statement");
+        return error.PrepareFailed;
+    }
+    return .{ .raw = stmt };
+}
+
 /// Owning wrapper over `duckdb_prepared_statement`.
 /// Parameter indices are 1-based (`1..=paramCount()`), matching SQL `$1..$N` and DuckDB's C API.
 pub const Statement = struct {
     raw: ?c.duckdb_prepared_statement,
-
-    pub fn initRaw(conn: c.duckdb_connection, sql: [:0]const u8, diag: ?*ErrorDetail) Error!Statement {
-        var stmt: c.duckdb_prepared_statement = null;
-        if (c.duckdb_prepare(conn, sql.ptr, &stmt) == c.DuckDBError) {
-            defer if (stmt != null) c.duckdb_destroy_prepare(&stmt);
-            if (diag) |out| {
-                const raw_err: ?[*:0]const u8 = if (stmt != null) c.duckdb_prepare_error(stmt) else null;
-                if (raw_err) |ptr| {
-                    const span = std.mem.span(ptr);
-                    if (span.len > 0) {
-                        out.set(.invalid, span);
-                    } else {
-                        out.set(.invalid, "duckdb_prepare failed");
-                    }
-                } else {
-                    out.set(.invalid, "duckdb_prepare failed");
-                }
-            }
-            return error.PrepareFailed;
-        }
-        if (stmt == null) {
-            if (diag) |out| out.set(.invalid, "duckdb_prepare returned null statement");
-            return error.PrepareFailed;
-        }
-        return .{ .raw = stmt };
-    }
 
     pub fn deinit(self: *Statement) void {
         if (self.raw) |*ptr| {
@@ -78,78 +78,55 @@ pub const Statement = struct {
     }
 
     pub fn bindBool(self: *Statement, index_1based: usize, value: bool) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_boolean(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_boolean, value);
     }
 
     pub fn bindInt8(self: *Statement, index_1based: usize, value: i8) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_int8(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_int8, value);
     }
 
     pub fn bindInt16(self: *Statement, index_1based: usize, value: i16) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_int16(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_int16, value);
     }
 
     pub fn bindInt32(self: *Statement, index_1based: usize, value: i32) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_int32(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_int32, value);
     }
 
     pub fn bindInt64(self: *Statement, index_1based: usize, value: i64) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_int64(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_int64, value);
     }
 
     pub fn bindUInt8(self: *Statement, index_1based: usize, value: u8) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_uint8(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_uint8, value);
     }
 
     pub fn bindUInt16(self: *Statement, index_1based: usize, value: u16) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_uint16(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_uint16, value);
     }
 
     pub fn bindUInt32(self: *Statement, index_1based: usize, value: u32) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_uint32(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_uint32, value);
     }
 
     pub fn bindUInt64(self: *Statement, index_1based: usize, value: u64) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_uint64(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_uint64, value);
     }
 
     pub fn bindFloat32(self: *Statement, index_1based: usize, value: f32) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_float(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_float, value);
     }
 
     pub fn bindFloat64(self: *Statement, index_1based: usize, value: f64) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_double(ptr, index_1based, value));
+        return self.bindScalar(index_1based, c.duckdb_bind_double, value);
     }
 
     pub fn bindString(self: *Statement, index_1based: usize, bytes: []const u8) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_varchar_length(
-            ptr,
-            index_1based,
-            c_internal.emptySafePtr(bytes),
-            bytes.len,
-        ));
+        return self.bindBytes(index_1based, c.duckdb_bind_varchar_length, bytes);
     }
 
     pub fn bindBlob(self: *Statement, index_1based: usize, bytes: []const u8) Error!void {
-        const ptr = try self.validateParam(index_1based);
-        return checkBind(c.duckdb_bind_blob(
-            ptr,
-            index_1based,
-            c_internal.emptySafePtr(bytes),
-            bytes.len,
-        ));
+        return self.bindBytes(index_1based, c.duckdb_bind_blob, bytes);
     }
 
     pub fn bindValue(self: *Statement, index_1based: usize, value: Value) Error!void {
@@ -172,14 +149,19 @@ pub const Statement = struct {
     }
 
     pub fn execute(self: *Statement, diag: ?*ErrorDetail) Error!Result {
-        const ptr = self.raw orelse return error.InvalidArgument;
+        const ptr = self.raw orelse {
+            ErrorDetail.setFallback(diag, .invalid, null, "statement handle is closed");
+            return error.InvalidArgument;
+        };
         var res = std.mem.zeroes(c.duckdb_result);
         if (c.duckdb_execute_prepared(ptr, &res) == c.DuckDBError) {
             defer c.duckdb_destroy_result(&res);
-            ErrorDetail.captureResult(diag, &res);
-            if (diag) |out| {
-                if (!out.hasError()) out.set(.invalid, "duckdb_execute_prepared failed");
-            }
+            ErrorDetail.setFallback(
+                diag,
+                ErrorType.fromRaw(c.duckdb_result_error_type(&res)),
+                c.duckdb_result_error(&res),
+                "duckdb_execute_prepared failed",
+            );
             return error.ExecutionFailed;
         }
         return Result.fromOwnedRaw(res);
@@ -189,6 +171,26 @@ pub const Statement = struct {
         var res = try self.execute(diag);
         defer res.deinit();
         return res.rowsChanged();
+    }
+
+    inline fn bindScalar(
+        self: *Statement,
+        index_1based: usize,
+        comptime c_fn: anytype,
+        value: anytype,
+    ) Error!void {
+        const ptr = try self.validateParam(index_1based);
+        return checkBind(c_fn(ptr, index_1based, value));
+    }
+
+    inline fn bindBytes(
+        self: *Statement,
+        index_1based: usize,
+        comptime c_fn: anytype,
+        bytes: []const u8,
+    ) Error!void {
+        const ptr = try self.validateParam(index_1based);
+        return checkBind(c_fn(ptr, index_1based, c_internal.emptySafePtr(bytes), bytes.len));
     }
 
     fn validateParam(self: *const Statement, index_1based: usize) Error!c.duckdb_prepared_statement {
@@ -204,51 +206,43 @@ pub const Statement = struct {
     }
 };
 
-const TestConn = struct {
-    db: c.duckdb_database = null,
-    conn: c.duckdb_connection = null,
+const TestSession = @import("test_support.zig").TestSession;
 
-    fn open() !TestConn {
-        var self: TestConn = .{};
-        if (c.duckdb_open(null, &self.db) == c.DuckDBError) return error.OpenFailed;
-        errdefer c.duckdb_close(&self.db);
-        if (c.duckdb_connect(self.db, &self.conn) == c.DuckDBError) return error.ConnectFailed;
-        return self;
-    }
-
-    fn deinit(self: *TestConn) void {
-        if (self.conn != null) c.duckdb_disconnect(&self.conn);
-        if (self.db != null) c.duckdb_close(&self.db);
-    }
-
-    fn execSql(self: *TestConn, sql: [:0]const u8) !void {
-        var raw = std.mem.zeroes(c.duckdb_result);
-        defer c.duckdb_destroy_result(&raw);
-        if (c.duckdb_query(self.conn, sql.ptr, &raw) == c.DuckDBError) {
-            return error.QueryFailed;
-        }
-    }
-};
-
-test "Statement initRaw captures prepare error into ErrorDetail" {
-    var tc = try TestConn.open();
+test "statement.initRaw captures prepare error, rejects interior NUL, and overwrites stale diag" {
+    var tc = try TestSession.open();
     defer tc.deinit();
 
     var diag: ErrorDetail = .empty;
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.InvalidArgument,
+        initRaw(null, "SELECT 1", &diag),
+    );
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.InvalidArgument,
+        initRaw(tc.conn, "SELECT 1\x00DROP TABLE x", &diag),
+    );
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
     try std.testing.expectError(
         error.PrepareFailed,
-        Statement.initRaw(tc.conn, "SELECT FROM WHERE ???", &diag),
+        initRaw(tc.conn, "SELECT FROM WHERE ???", &diag),
     );
     try std.testing.expect(diag.hasError());
     try std.testing.expect(diag.slice().len > 0);
 }
 
 test "Statement parameter metadata, 1-based bounds checks, and zero-leak paramName" {
-    var tc = try TestConn.open();
+    var tc = try TestSession.open();
     defer tc.deinit();
 
     var diag: ErrorDetail = .empty;
-    var stmt = try Statement.initRaw(tc.conn, "SELECT $alpha::INTEGER, $beta::VARCHAR", &diag);
+    var stmt = try initRaw(tc.conn, "SELECT $alpha::INTEGER, $beta::VARCHAR", &diag);
     defer stmt.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), stmt.paramCount());
@@ -276,10 +270,10 @@ test "Statement parameter metadata, 1-based bounds checks, and zero-leak paramNa
 }
 
 test "Statement binds all scalars, NULL, UTF-8 strings, blobs, clearBindings, and exec" {
-    var tc = try TestConn.open();
+    var tc = try TestSession.open();
     defer tc.deinit();
 
-    try tc.execSql(
+    try tc.exec(
         \\CREATE TABLE bind_test (
         \\  b BOOLEAN,
         \\  i8 TINYINT,
@@ -299,7 +293,7 @@ test "Statement binds all scalars, NULL, UTF-8 strings, blobs, clearBindings, an
     );
 
     var diag: ErrorDetail = .empty;
-    var insert_stmt = try Statement.initRaw(
+    var insert_stmt = try initRaw(
         tc.conn,
         "INSERT INTO bind_test VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         &diag,
@@ -312,7 +306,6 @@ test "Statement binds all scalars, NULL, UTF-8 strings, blobs, clearBindings, an
     const jp_str = "東京都渋谷区DuckDBテスト文字列";
     const blob_data = "\x00\x01\x7f\x80\xfe\xff";
 
-    // Row 1: short string + blob + all scalar types.
     try insert_stmt.bindBool(1, true);
     try insert_stmt.bindInt8(2, -12);
     try insert_stmt.bindInt16(3, -1234);
@@ -329,7 +322,6 @@ test "Statement binds all scalars, NULL, UTF-8 strings, blobs, clearBindings, an
     try insert_stmt.bindNull(14);
     try std.testing.expectEqual(@as(u64, 1), try insert_stmt.exec(&diag));
 
-    // Clear bindings, verify re-binding with bindValue for short/long/Japanese strings and empty blob.
     try insert_stmt.clearBindings();
     const strings = [_][]const u8{ "hi", long_str, jp_str };
     for (strings, 0..) |s, idx| {
@@ -350,7 +342,7 @@ test "Statement binds all scalars, NULL, UTF-8 strings, blobs, clearBindings, an
         try std.testing.expectEqual(@as(u64, 1), try insert_stmt.exec(&diag));
     }
 
-    var sel_stmt = try Statement.initRaw(tc.conn, "SELECT * FROM bind_test", &diag);
+    var sel_stmt = try initRaw(tc.conn, "SELECT * FROM bind_test", &diag);
     defer sel_stmt.deinit();
 
     var res = try sel_stmt.execute(&diag);
@@ -361,7 +353,6 @@ test "Statement binds all scalars, NULL, UTF-8 strings, blobs, clearBindings, an
 
     try std.testing.expectEqual(@as(usize, 4), chunk.size());
 
-    // Row 0 assertions across all 14 columns.
     try std.testing.expectEqual(@as(?bool, true), try (try chunk.vector(0)).getScalar(bool, 0));
     try std.testing.expectEqual(@as(?i8, -12), try (try chunk.vector(1)).getScalar(i8, 0));
     try std.testing.expectEqual(@as(?i16, -1234), try (try chunk.vector(2)).getScalar(i16, 0));
@@ -377,7 +368,6 @@ test "Statement binds all scalars, NULL, UTF-8 strings, blobs, clearBindings, an
     try std.testing.expectEqualSlices(u8, blob_data, (try (try chunk.vector(12)).getBlob(0)).?);
     try std.testing.expectEqual(@as(?i32, null), try (try chunk.vector(13)).getScalar(i32, 0));
 
-    // String/blob rows 1..3.
     const v_str = try chunk.vector(11);
     const v_blob = try chunk.vector(12);
     try std.testing.expectEqualStrings("hi", (try v_str.getString(1)).?);
@@ -388,25 +378,28 @@ test "Statement binds all scalars, NULL, UTF-8 strings, blobs, clearBindings, an
     try std.testing.expectEqualSlices(u8, blob_data, (try v_blob.getBlob(3)).?);
 }
 
-test "Statement execute captures runtime error into ErrorDetail" {
-    var tc = try TestConn.open();
+test "Statement execute captures runtime error into ErrorDetail and overwrites stale diag" {
+    var tc = try TestSession.open();
     defer tc.deinit();
 
     var diag: ErrorDetail = .empty;
-    var stmt = try Statement.initRaw(tc.conn, "SELECT CAST($1 AS INTEGER)", &diag);
+    diag.set(.constraint, "stale");
+
+    var stmt = try initRaw(tc.conn, "SELECT CAST($1 AS INTEGER)", &diag);
     defer stmt.deinit();
 
     try stmt.bindString(1, "not_an_integer");
     try std.testing.expectError(error.ExecutionFailed, stmt.execute(&diag));
     try std.testing.expect(diag.hasError());
     try std.testing.expect(diag.slice().len > 0);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
 }
 
 test "Statement deinit is idempotent and guards post-deinit calls" {
-    var tc = try TestConn.open();
+    var tc = try TestSession.open();
     defer tc.deinit();
 
-    var stmt = try Statement.initRaw(tc.conn, "SELECT $1::INTEGER", null);
+    var stmt = try initRaw(tc.conn, "SELECT $1::INTEGER", null);
     stmt.deinit();
     stmt.deinit();
 

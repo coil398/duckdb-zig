@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const err = @import("error.zig");
 const Error = err.Error;
+const ErrorType = err.ErrorType;
 const ErrorDetail = err.ErrorDetail;
 const types = @import("types.zig");
 const TypeId = types.TypeId;
@@ -73,12 +74,20 @@ pub const Result = struct {
     /// When `duckdb_fetch_chunk` returns `null`, inspects `duckdb_result_error` so
     /// mid-stream errors are captured into `diag` and surfaced as `error.QueryFailed`.
     pub fn fetchChunk(self: *Result, diag: ?*ErrorDetail) Error!?DataChunk {
-        const raw = if (self.raw) |*r| r else return error.InvalidArgument;
+        const raw = if (self.raw) |*r| r else {
+            ErrorDetail.setFallback(diag, .invalid, null, "result handle is closed");
+            return error.InvalidArgument;
+        };
         const raw_chunk = c.duckdb_fetch_chunk(raw.*);
         if (raw_chunk == null) {
             const raw_err: ?[*:0]const u8 = c.duckdb_result_error(raw);
             if (raw_err != null) {
-                ErrorDetail.captureResult(diag, raw);
+                ErrorDetail.setFallback(
+                    diag,
+                    ErrorType.fromRaw(c.duckdb_result_error_type(raw)),
+                    raw_err,
+                    "duckdb_fetch_chunk failed",
+                );
                 return error.QueryFailed;
             }
             return null;
@@ -87,35 +96,10 @@ pub const Result = struct {
     }
 };
 
-const TestConn = struct {
-    db: c.duckdb_database = null,
-    conn: c.duckdb_connection = null,
-
-    fn open() !TestConn {
-        var self: TestConn = .{};
-        if (c.duckdb_open(null, &self.db) == c.DuckDBError) return error.OpenFailed;
-        errdefer c.duckdb_close(&self.db);
-        if (c.duckdb_connect(self.db, &self.conn) == c.DuckDBError) return error.ConnectFailed;
-        return self;
-    }
-
-    fn deinit(self: *TestConn) void {
-        if (self.conn != null) c.duckdb_disconnect(&self.conn);
-        if (self.db != null) c.duckdb_close(&self.db);
-    }
-
-    fn query(self: *TestConn, sql: [:0]const u8) !Result {
-        var raw = std.mem.zeroes(c.duckdb_result);
-        if (c.duckdb_query(self.conn, sql.ptr, &raw) == c.DuckDBError) {
-            c.duckdb_destroy_result(&raw);
-            return error.QueryFailed;
-        }
-        return Result.fromOwnedRaw(raw);
-    }
-};
+const TestSession = @import("test_support.zig").TestSession;
 
 test "Result reads multiple chunks including partial trailing chunk and column metadata" {
-    var tc = try TestConn.open();
+    var tc = try TestSession.open();
     defer tc.deinit();
 
     var res = try tc.query("SELECT i AS id, ('row_' || i::VARCHAR) AS label FROM generate_series(1, 4500) AS t(i)");
@@ -176,7 +160,7 @@ test "Result reads multiple chunks including partial trailing chunk and column m
 }
 
 test "Result reports rowsChanged and statement metadata for DML" {
-    var tc = try TestConn.open();
+    var tc = try TestSession.open();
     defer tc.deinit();
 
     {
@@ -194,7 +178,7 @@ test "Result reports rowsChanged and statement metadata for DML" {
 }
 
 test "Result deinit is idempotent and guards post-deinit calls" {
-    var tc = try TestConn.open();
+    var tc = try TestSession.open();
     defer tc.deinit();
 
     var res = try tc.query("SELECT 42 AS answer");
