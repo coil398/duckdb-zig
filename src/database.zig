@@ -5,11 +5,13 @@ const err = @import("error.zig");
 const Error = err.Error;
 const ErrorType = err.ErrorType;
 const ErrorDetail = err.ErrorDetail;
+const TypeId = @import("types.zig").TypeId;
 const Result = @import("result.zig").Result;
 const statement = @import("statement.zig");
 const Statement = statement.Statement;
 const appender_mod = @import("appender.zig");
 const Appender = appender_mod.Appender;
+const sql_mod = @import("sql.zig");
 
 /// Owning wrapper over `duckdb_config` used when opening a `Database`.
 pub const Config = struct {
@@ -184,6 +186,117 @@ pub const Connection = struct {
 
     pub fn tableAppender(self: *Connection, table: [:0]const u8, diag: ?*ErrorDetail) Error!Appender {
         return self.appender(null, null, table, diag);
+    }
+
+    pub fn tableAppenderSlice(
+        self: *Connection,
+        gpa: std.mem.Allocator,
+        table: []const u8,
+        diag: ?*ErrorDetail,
+    ) Error!Appender {
+        if (self.raw == null) {
+            ErrorDetail.setFallback(diag, .invalid, null, "connection handle is closed");
+            return error.InvalidArgument;
+        }
+        const table_z = try dupeZWithDiag(gpa, table, diag, "table name contains interior NUL byte");
+        defer gpa.free(table_z);
+        return self.tableAppender(table_z, diag);
+    }
+
+    /// Executes a SQL slice with tuple parameters and returns an owning `Result`.
+    /// When `params` is empty (`.{}`), delegates directly to `query` so multi-statement
+    /// SQL is supported and syntax errors surface as `error.QueryFailed`.
+    pub fn queryParams(
+        self: *Connection,
+        gpa: std.mem.Allocator,
+        sql_text: []const u8,
+        params: anytype,
+        diag: ?*ErrorDetail,
+    ) Error!Result {
+        const P = @TypeOf(params);
+        const info = @typeInfo(P);
+        if (info != .@"struct" or !info.@"struct".is_tuple) {
+            @compileError("Connection.queryParams expects a tuple of parameters, got: " ++ @typeName(P));
+        }
+        if (self.raw == null) {
+            ErrorDetail.setFallback(diag, .invalid, null, "connection handle is closed");
+            return error.InvalidArgument;
+        }
+
+        const sql_z = try dupeZWithDiag(gpa, sql_text, diag, "SQL contains interior NUL byte");
+        defer gpa.free(sql_z);
+
+        if (info.@"struct".field_names.len == 0) {
+            return self.query(sql_z, diag);
+        }
+
+        var stmt = try self.prepare(sql_z, diag);
+        defer stmt.deinit();
+
+        stmt.bindAll(params) catch |e| {
+            ErrorDetail.setFallback(diag, .binder, null, "duckdb parameter bind failed");
+            return e;
+        };
+
+        return stmt.execute(diag);
+    }
+
+    /// Executes a SQL slice with tuple parameters and returns the changed row count.
+    pub fn execParams(
+        self: *Connection,
+        gpa: std.mem.Allocator,
+        sql_text: []const u8,
+        params: anytype,
+        diag: ?*ErrorDetail,
+    ) Error!u64 {
+        var res = try self.queryParams(gpa, sql_text, params, diag);
+        defer res.deinit();
+        return res.rowsChanged();
+    }
+
+    /// Executes a SQL slice with tuple parameters and returns column 0 of the first row
+    /// as `?T`, or `null` when the result is empty or the value is SQL NULL.
+    /// Accepts strictly by-value scalar types mapped by `TypeId.fromZigType`.
+    pub fn scalar(
+        self: *Connection,
+        comptime T: type,
+        gpa: std.mem.Allocator,
+        sql_text: []const u8,
+        params: anytype,
+        diag: ?*ErrorDetail,
+    ) Error!?T {
+        comptime {
+            _ = TypeId.fromZigType(T);
+        }
+        var res = try self.queryParams(gpa, sql_text, params, diag);
+        defer res.deinit();
+
+        const row = (try res.nextRow(diag)) orelse return null;
+        return row.get(?T, 0) catch |e| {
+            ErrorDetail.setFallback(
+                diag,
+                if (e == error.TypeMismatch) .mismatch_type else .invalid,
+                null,
+                "duckdb scalar read failed",
+            );
+            return e;
+        };
+    }
+
+    fn dupeZWithDiag(
+        gpa: std.mem.Allocator,
+        text: []const u8,
+        diag: ?*ErrorDetail,
+        nul_fallback: []const u8,
+    ) Error![:0]u8 {
+        return sql_mod.dupeZ(gpa, text) catch |e| {
+            if (e == error.OutOfMemory) {
+                ErrorDetail.setFallback(diag, .out_of_memory, null, "out of memory");
+            } else {
+                ErrorDetail.setFallback(diag, .invalid, null, nul_fallback);
+            }
+            return e;
+        };
     }
 };
 
@@ -360,4 +473,120 @@ test "Connection exec, query, prepare, tableAppender, interior NUL rejection, an
     db.deinit();
     db.deinit();
     try std.testing.expectError(error.InvalidArgument, db.connect(&diag));
+}
+
+test "Connection.queryParams, execParams, scalar, and tableAppenderSlice ergonomics and diag overwrite" {
+    const gpa = std.testing.allocator;
+    var diag: ErrorDetail = .empty;
+    var db = try Database.openInMemory(null, &diag);
+    defer db.deinit();
+    var conn = try db.connect(&diag);
+    defer conn.deinit();
+
+    // 0-params fast path supports multi-statement SQL.
+    _ = try conn.execParams(
+        gpa,
+        "CREATE TABLE kv_ergo (id INTEGER, name VARCHAR); INSERT INTO kv_ergo VALUES (1, 'one');",
+        .{},
+        &diag,
+    );
+
+    // 0-params syntax error preserves error.QueryFailed.
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.QueryFailed, conn.queryParams(gpa, "SELEC 1", .{}, &diag));
+    try std.testing.expectEqual(ErrorType.parser, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    // Multi-param execParams.
+    const changed = try conn.execParams(
+        gpa,
+        "INSERT INTO kv_ergo VALUES ($1, $2)",
+        .{ @as(i32, 2), "two" },
+        &diag,
+    );
+    try std.testing.expectEqual(@as(u64, 1), changed);
+
+    // tableAppenderSlice.
+    {
+        const table_name: []const u8 = "kv_ergo";
+        var app = try conn.tableAppenderSlice(gpa, table_name, &diag);
+        defer app.deinit();
+        try app.beginRow(&diag);
+        try app.appendInt32(3, &diag);
+        try app.appendString("three", &diag);
+        try app.endRow(&diag);
+        try app.close(&diag);
+    }
+
+    // queryParams reading rows.
+    {
+        var res = try conn.queryParams(gpa, "SELECT id, name FROM kv_ergo WHERE id >= $1 ORDER BY id", .{2}, &diag);
+        defer res.deinit();
+        const r0 = (try res.nextRow(&diag)).?;
+        try std.testing.expectEqual(@as(i32, 2), try r0.get(i32, 0));
+        try std.testing.expectEqualStrings("two", try r0.get([]const u8, 1));
+        const r1 = (try res.nextRow(&diag)).?;
+        try std.testing.expectEqual(@as(i32, 3), try r1.get(i32, 0));
+        try std.testing.expectEqualStrings("three", try r1.get([]const u8, 1));
+        try std.testing.expect((try res.nextRow(&diag)) == null);
+    }
+
+    // scalar: exact, widened, empty result, SQL NULL, and TypeMismatch overwriting stale diag.
+    try std.testing.expectEqual(@as(?i64, 3), try conn.scalar(i64, gpa, "SELECT count(*) FROM kv_ergo", .{}, &diag));
+    try std.testing.expectEqual(@as(?i64, 2), try conn.scalar(i64, gpa, "SELECT id FROM kv_ergo WHERE name = $1", .{"two"}, &diag));
+    try std.testing.expectEqual(@as(?i64, null), try conn.scalar(i64, gpa, "SELECT id FROM kv_ergo WHERE id = $1", .{999}, &diag));
+    try std.testing.expectEqual(@as(?i64, null), try conn.scalar(i64, gpa, "SELECT CAST(NULL AS BIGINT)", .{}, &diag));
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.TypeMismatch,
+        conn.scalar(i64, gpa, "SELECT name FROM kv_ergo WHERE id = $1", .{1}, &diag),
+    );
+    try std.testing.expectEqual(ErrorType.mismatch_type, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    // Bind error overwrites stale diag.
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.IndexOutOfBounds,
+        conn.queryParams(gpa, "SELECT $1::INTEGER", .{ 1, 2 }, &diag),
+    );
+    try std.testing.expectEqual(ErrorType.binder, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    // Interior NUL overwrites stale diag.
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.InvalidArgument,
+        conn.queryParams(gpa, "SELECT 1\x00DROP", .{}, &diag),
+    );
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(
+        error.InvalidArgument,
+        conn.tableAppenderSlice(gpa, "kv_ergo\x00x", &diag),
+    );
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    // Closed connection overwrites stale diag.
+    conn.deinit();
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.InvalidArgument, conn.queryParams(gpa, "SELECT 1", .{}, &diag));
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+    try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.InvalidArgument, conn.execParams(gpa, "SELECT 1", .{}, &diag));
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.InvalidArgument, conn.scalar(i64, gpa, "SELECT 1", .{}, &diag));
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
+
+    diag.set(.constraint, "stale");
+    try std.testing.expectError(error.InvalidArgument, conn.tableAppenderSlice(gpa, "kv_ergo", &diag));
+    try std.testing.expectEqual(ErrorType.invalid, diag.error_type);
 }

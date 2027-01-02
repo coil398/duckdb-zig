@@ -24,6 +24,9 @@ pub const StatementType = types.StatementType;
 pub const ValidityMask = validity.ValidityMask;
 pub const Vector = vector.Vector;
 pub const DataChunk = chunk.DataChunk;
+pub const StringColumn = chunk.StringColumn;
+pub const ChunkView = chunk.ChunkView;
+pub const Row = chunk.Row;
 
 pub const Result = result.Result;
 pub const Statement = statement.Statement;

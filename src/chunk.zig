@@ -22,6 +22,113 @@ pub fn initFromRawLogicalTypes(raw_types: []const c.duckdb_logical_type) Error!D
     return .{ .raw = raw_chunk };
 }
 
+/// Borrowed typed view over a `VARCHAR` column vector inside a `DataChunk`.
+/// Invalidated when the parent `DataChunk` calls `reset()` or `deinit()`.
+pub const StringColumn = struct {
+    vec: Vector,
+    row_count: usize,
+
+    pub fn get(self: StringColumn, row_idx: usize) Error![]const u8 {
+        if (row_idx >= self.row_count) return error.IndexOutOfBounds;
+        return (try self.vec.getString(row_idx)) orelse error.NullValue;
+    }
+
+    pub fn getOptional(self: StringColumn, row_idx: usize) Error!?[]const u8 {
+        if (row_idx >= self.row_count) return error.IndexOutOfBounds;
+        return self.vec.getString(row_idx);
+    }
+};
+
+/// Non-owning read-only view over a `DataChunk` with a captured row count.
+/// Stores `*const DataChunk` so mutating/owning operations cannot be called on a view.
+/// Invalidated when the underlying `DataChunk` calls `reset()` or `deinit()`,
+/// or when the owning `Result` advances or calls `deinit()`.
+pub const ChunkView = struct {
+    chunk: *const DataChunk,
+    row_count: usize,
+
+    pub fn size(self: ChunkView) usize {
+        return self.row_count;
+    }
+
+    pub fn columnCount(self: ChunkView) usize {
+        return self.chunk.columnCount();
+    }
+
+    pub fn vector(self: ChunkView, col_idx: usize) Error!Vector {
+        return self.chunk.vector(col_idx);
+    }
+
+    pub fn get(self: ChunkView, comptime T: type, col_idx: usize, row_idx: usize) Error!T {
+        const vec = try self.chunk.vector(col_idx);
+        if (row_idx >= self.row_count) return error.IndexOutOfBounds;
+        return readVectorCell(T, vec, row_idx);
+    }
+
+    pub fn isNull(self: ChunkView, col_idx: usize, row_idx: usize) Error!bool {
+        const vec = try self.chunk.vector(col_idx);
+        if (row_idx >= self.row_count) return error.IndexOutOfBounds;
+        return !vec.isValid(row_idx);
+    }
+
+    pub fn sliceConst(self: ChunkView, comptime T: type, col_idx: usize) Error![]const T {
+        return (try self.chunk.vector(col_idx)).sliceConst(T, self.row_count);
+    }
+
+    pub fn strings(self: ChunkView, col_idx: usize) Error!StringColumn {
+        const vec = try self.chunk.vector(col_idx);
+        if (vec.typeId() != .varchar) return error.TypeMismatch;
+        return .{ .vec = vec, .row_count = self.row_count };
+    }
+};
+
+/// Non-owning borrowed view over a single row inside a `ChunkView`.
+/// Invalidated when the parent `DataChunk` calls `reset()` or `deinit()`,
+/// or when the owning `Result` advances or calls `deinit()`.
+pub const Row = struct {
+    chunk: ChunkView,
+    row_idx: usize,
+
+    pub fn get(self: Row, comptime T: type, col_idx: usize) Error!T {
+        return self.chunk.get(T, col_idx, self.row_idx);
+    }
+
+    pub fn isNull(self: Row, col_idx: usize) Error!bool {
+        return self.chunk.isNull(col_idx, self.row_idx);
+    }
+
+    pub fn columnCount(self: Row) usize {
+        return self.chunk.columnCount();
+    }
+};
+
+fn isSupportedScalar(comptime T: type) bool {
+    return switch (T) {
+        bool, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64 => true,
+        else => false,
+    };
+}
+
+fn readVectorCell(comptime T: type, vec: Vector, row_idx: usize) Error!T {
+    if (T == Value) return vec.getValue(row_idx);
+    if (T == []const u8) return (try vec.getString(row_idx)) orelse error.NullValue;
+    if (T == ?[]const u8) return vec.getString(row_idx);
+    switch (@typeInfo(T)) {
+        .optional => |opt| {
+            if (comptime !isSupportedScalar(opt.child)) {
+                @compileError("unsupported column type for chunk cell read: " ++ @typeName(T));
+            }
+            return vec.getScalarWidened(opt.child, row_idx);
+        },
+        else => {
+            if (comptime !isSupportedScalar(T)) {
+                @compileError("unsupported column type for chunk cell read: " ++ @typeName(T));
+            }
+            return (try vec.getScalarWidened(T, row_idx)) orelse error.NullValue;
+        },
+    }
+}
+
 /// Owning wrapper over `duckdb_data_chunk`.
 pub const DataChunk = struct {
     raw: ?c.duckdb_data_chunk,
@@ -107,6 +214,26 @@ pub const DataChunk = struct {
         const raw_vec = c.duckdb_data_chunk_get_vector(r, col_idx);
         if (raw_vec == null) return error.InvalidArgument;
         return Vector.fromRaw(raw_vec, vectorSize());
+    }
+
+    pub fn view(self: *const DataChunk) ChunkView {
+        return .{ .chunk = self, .row_count = self.size() };
+    }
+
+    pub fn get(self: *const DataChunk, comptime T: type, col_idx: usize, row_idx: usize) Error!T {
+        return self.view().get(T, col_idx, row_idx);
+    }
+
+    pub fn isNull(self: *const DataChunk, col_idx: usize, row_idx: usize) Error!bool {
+        return self.view().isNull(col_idx, row_idx);
+    }
+
+    pub fn sliceConst(self: *const DataChunk, comptime T: type, col_idx: usize) Error![]const T {
+        return self.view().sliceConst(T, col_idx);
+    }
+
+    pub fn strings(self: *const DataChunk, col_idx: usize) Error!StringColumn {
+        return self.view().strings(col_idx);
     }
 };
 
@@ -569,4 +696,108 @@ test "DataChunk and Vector error handling and idempotent deinit" {
     try std.testing.expectError(error.InvalidArgument, chunk.setSize(0));
     try std.testing.expectError(error.InvalidArgument, chunk.vector(0));
     chunk.deinit();
+}
+
+test "DataChunk, ChunkView, Row, and StringColumn typed reads, null checks, widening, and bounds" {
+    const schema = [_]TypeId{ .integer, .bigint, .double, .boolean, .varchar, .blob };
+    var chunk = try DataChunk.initTypes(std.testing.allocator, &schema);
+    defer chunk.deinit();
+
+    const v_i32 = try chunk.vector(0);
+    const v_i64 = try chunk.vector(1);
+    const v_f64 = try chunk.vector(2);
+    const v_bool = try chunk.vector(3);
+    const v_str = try chunk.vector(4);
+    const v_blob = try chunk.vector(5);
+
+    try v_i32.setScalar(i32, 0, -7);
+    try v_i32.setScalar(i32, 1, null);
+    try v_i64.setScalar(i64, 0, 123456);
+    try v_i64.setScalar(i64, 1, 99);
+    try v_f64.setScalar(f64, 0, 2.5);
+    try v_f64.setScalar(f64, 1, null);
+    try v_bool.setScalar(bool, 0, true);
+    try v_bool.setScalar(bool, 1, false);
+    try v_str.setOptionalString(0, "hello");
+    try v_str.setOptionalString(1, null);
+    try v_blob.setBlob(0, "\x00\xff");
+    try v_blob.setOptionalBlob(1, null);
+    try chunk.setSize(2);
+
+    const cv = chunk.view();
+    try std.testing.expectEqual(@as(usize, 2), cv.size());
+    try std.testing.expectEqual(@as(usize, 6), cv.columnCount());
+    try std.testing.expectEqual(TypeId.integer, (try cv.vector(0)).typeId());
+
+    // Exact and widened reads on DataChunk and ChunkView.
+    try std.testing.expectEqual(@as(i32, -7), try chunk.get(i32, 0, 0));
+    try std.testing.expectEqual(@as(i64, -7), try chunk.get(i64, 0, 0));
+    try std.testing.expectEqual(@as(?i64, -7), try cv.get(?i64, 0, 0));
+    try std.testing.expectEqual(@as(?i64, null), try cv.get(?i64, 0, 1));
+    try std.testing.expectError(error.NullValue, chunk.get(i32, 0, 1));
+    try std.testing.expectError(error.NullValue, cv.get(i64, 0, 1));
+    try std.testing.expectEqual(@as(f64, 2.5), try cv.get(f64, 2, 0));
+    try std.testing.expectEqual(@as(bool, true), try cv.get(bool, 3, 0));
+    try std.testing.expectEqualStrings("hello", try chunk.get([]const u8, 4, 0));
+    try std.testing.expectEqualStrings("hello", (try cv.get(?[]const u8, 4, 0)).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try cv.get(?[]const u8, 4, 1));
+    try std.testing.expectError(error.NullValue, cv.get([]const u8, 4, 1));
+
+    // Value reads.
+    try std.testing.expectEqual(Value{ .int32 = -7 }, try chunk.get(Value, 0, 0));
+    try std.testing.expectEqual(Value.null_val, try chunk.get(Value, 0, 1));
+    try std.testing.expectEqualSlices(u8, "\x00\xff", (try cv.get(Value, 5, 0)).blob);
+    try std.testing.expectEqual(Value.null_val, try cv.get(Value, 5, 1));
+
+    // isNull checks.
+    try std.testing.expect(!(try chunk.isNull(0, 0)));
+    try std.testing.expect(try chunk.isNull(0, 1));
+    try std.testing.expect(!(try cv.isNull(4, 0)));
+    try std.testing.expect(try cv.isNull(4, 1));
+
+    // sliceConst and StringColumn.
+    try std.testing.expectEqualSlices(i64, &.{ 123456, 99 }, try chunk.sliceConst(i64, 1));
+    try std.testing.expectEqualSlices(i64, &.{ 123456, 99 }, try cv.sliceConst(i64, 1));
+    const strs = try chunk.strings(4);
+    try std.testing.expectEqualStrings("hello", try strs.get(0));
+    try std.testing.expectError(error.NullValue, strs.get(1));
+    try std.testing.expectEqualStrings("hello", (try strs.getOptional(0)).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try strs.getOptional(1));
+    try std.testing.expectError(error.IndexOutOfBounds, strs.get(2));
+    try std.testing.expectError(error.IndexOutOfBounds, strs.getOptional(2));
+    try std.testing.expectError(error.TypeMismatch, chunk.strings(0));
+    try std.testing.expectError(error.TypeMismatch, cv.strings(5));
+
+    // Row wrapper.
+    const row0: Row = .{ .chunk = cv, .row_idx = 0 };
+    const row1: Row = .{ .chunk = cv, .row_idx = 1 };
+    try std.testing.expectEqual(@as(usize, 6), row0.columnCount());
+    try std.testing.expectEqual(@as(i64, -7), try row0.get(i64, 0));
+    try std.testing.expectEqualStrings("hello", try row0.get([]const u8, 4));
+    try std.testing.expect(!(try row0.isNull(0)));
+    try std.testing.expect(try row1.isNull(0));
+    try std.testing.expectError(error.NullValue, row1.get(i32, 0));
+    try std.testing.expectEqual(@as(?i32, null), try row1.get(?i32, 0));
+
+    // TypeMismatch (narrowing / cross-category / non-varchar string).
+    try std.testing.expectError(error.TypeMismatch, cv.get(i32, 1, 0));
+    try std.testing.expectError(error.TypeMismatch, cv.get(f64, 0, 0));
+    try std.testing.expectError(error.TypeMismatch, cv.get([]const u8, 0, 0));
+    try std.testing.expectError(error.TypeMismatch, cv.get(?[]const u8, 5, 0));
+    try std.testing.expectError(error.TypeMismatch, cv.sliceConst(i32, 1));
+
+    // Bounds checks (col_idx checked before row_idx).
+    try std.testing.expectError(error.IndexOutOfBounds, cv.get(i32, 6, 0));
+    try std.testing.expectError(error.IndexOutOfBounds, cv.get(i32, 0, 2));
+    try std.testing.expectError(error.IndexOutOfBounds, cv.isNull(6, 0));
+    try std.testing.expectError(error.IndexOutOfBounds, cv.isNull(0, 2));
+    try std.testing.expectError(error.IndexOutOfBounds, chunk.isNull(6, 99));
+    try std.testing.expectError(error.IndexOutOfBounds, chunk.isNull(0, 2));
+
+    // Closed-handle errors.
+    chunk.deinit();
+    try std.testing.expectError(error.InvalidArgument, chunk.get(i32, 0, 0));
+    try std.testing.expectError(error.InvalidArgument, chunk.isNull(0, 0));
+    try std.testing.expectError(error.InvalidArgument, chunk.sliceConst(i32, 0));
+    try std.testing.expectError(error.InvalidArgument, chunk.strings(0));
 }

@@ -9,18 +9,24 @@ const TypeId = types.TypeId;
 const LogicalType = types.LogicalType;
 const ReturnType = types.ReturnType;
 const StatementType = types.StatementType;
-const DataChunk = @import("chunk.zig").DataChunk;
+const chunk_mod = @import("chunk.zig");
+const DataChunk = chunk_mod.DataChunk;
+const ChunkView = chunk_mod.ChunkView;
+const Row = chunk_mod.Row;
 
 /// Owning wrapper over `duckdb_result`.
 /// Uses the chunk-based DuckDB C API (`duckdb_fetch_chunk`) rather than deprecated result accessors.
 pub const Result = struct {
     raw: ?c.duckdb_result,
+    current_chunk: ?DataChunk = null,
+    row_cursor: usize = 0,
 
     pub fn fromOwnedRaw(raw: c.duckdb_result) Result {
         return .{ .raw = raw };
     }
 
     pub fn deinit(self: *Result) void {
+        self.clearCurrentChunk();
         if (self.raw) |*raw| {
             c.duckdb_destroy_result(raw);
             self.raw = null;
@@ -71,9 +77,53 @@ pub const Result = struct {
     }
 
     /// Fetches the next owned `DataChunk`, or `null` at EOF.
+    /// Clears any chunk previously borrowed via `nextChunk`/`nextRow`.
     /// When `duckdb_fetch_chunk` returns `null`, inspects `duckdb_result_error` so
     /// mid-stream errors are captured into `diag` and surfaced as `error.QueryFailed`.
     pub fn fetchChunk(self: *Result, diag: ?*ErrorDetail) Error!?DataChunk {
+        self.clearCurrentChunk();
+        return self.fetchChunkRaw(diag);
+    }
+
+    /// Advances to the next non-empty chunk and returns a borrowed `ChunkView`,
+    /// or `null` at EOF. Empty (0-row) chunks are destroyed and skipped.
+    /// Marks the yielded chunk as consumed so a subsequent `nextRow` advances
+    /// to the next chunk instead of re-reading row 0.
+    /// The returned view is invalidated by the next `nextChunk`, `nextRow` (on
+    /// advancing), `fetchChunk`, or `deinit` call.
+    pub fn nextChunk(self: *Result, diag: ?*ErrorDetail) Error!?ChunkView {
+        if (!try self.loadNextNonEmptyChunk(diag)) return null;
+        const n = self.current_chunk.?.size();
+        self.row_cursor = n;
+        return .{ .chunk = &self.current_chunk.?, .row_count = n };
+    }
+
+    /// Advances to the next row across chunks and returns a borrowed `Row`,
+    /// or `null` at EOF. Empty (0-row) chunks are destroyed and skipped.
+    /// The returned row is invalidated by the next `nextRow` (when it crosses
+    /// a chunk boundary), `nextChunk`, `fetchChunk`, or `deinit` call.
+    pub fn nextRow(self: *Result, diag: ?*ErrorDetail) Error!?Row {
+        if (self.current_chunk == null or self.row_cursor >= self.current_chunk.?.size()) {
+            if (!try self.loadNextNonEmptyChunk(diag)) return null;
+        }
+        const n = self.current_chunk.?.size();
+        const r = self.row_cursor;
+        self.row_cursor = r + 1;
+        return .{
+            .chunk = .{ .chunk = &self.current_chunk.?, .row_count = n },
+            .row_idx = r,
+        };
+    }
+
+    fn clearCurrentChunk(self: *Result) void {
+        if (self.current_chunk) |*chunk| {
+            chunk.deinit();
+            self.current_chunk = null;
+        }
+        self.row_cursor = 0;
+    }
+
+    fn fetchChunkRaw(self: *Result, diag: ?*ErrorDetail) Error!?DataChunk {
         const raw = if (self.raw) |*r| r else {
             ErrorDetail.setFallback(diag, .invalid, null, "result handle is closed");
             return error.InvalidArgument;
@@ -93,6 +143,21 @@ pub const Result = struct {
             return null;
         }
         return DataChunk.fromOwnedRaw(raw_chunk);
+    }
+
+    fn loadNextNonEmptyChunk(self: *Result, diag: ?*ErrorDetail) Error!bool {
+        self.clearCurrentChunk();
+        while (try self.fetchChunkRaw(diag)) |chunk_val| {
+            var chunk = chunk_val;
+            if (chunk.size() == 0) {
+                chunk.deinit();
+                continue;
+            }
+            self.current_chunk = chunk;
+            self.row_cursor = 0;
+            return true;
+        }
+        return false;
     }
 };
 
@@ -193,4 +258,126 @@ test "Result deinit is idempotent and guards post-deinit calls" {
     try std.testing.expectError(error.InvalidArgument, res.columnType(0));
     try std.testing.expectError(error.InvalidArgument, res.columnLogicalType(0));
     try std.testing.expectError(error.InvalidArgument, res.fetchChunk(null));
+    try std.testing.expectError(error.InvalidArgument, res.nextChunk(null));
+    try std.testing.expectError(error.InvalidArgument, res.nextRow(null));
+}
+
+test "Result.nextChunk and nextRow iterate across multiple chunks and support mixed traversal" {
+    var tc = try TestSession.open();
+    defer tc.deinit();
+
+    var diag: ErrorDetail = .empty;
+    const cap = DataChunk.vectorSize();
+
+    // nextChunk across > 2 chunks (4500 rows).
+    {
+        var res = try tc.query("SELECT i AS id, ('v' || i::VARCHAR) AS label FROM generate_series(1, 4500) AS t(i)");
+        defer res.deinit();
+
+        var total: usize = 0;
+        var chunks: usize = 0;
+        while (try res.nextChunk(&diag)) |cv| {
+            try std.testing.expect(cv.size() > 0 and cv.size() <= cap);
+            const ids = try cv.sliceConst(i64, 0);
+            const labels = try cv.strings(1);
+            for (ids, 0..) |id, r| {
+                total += 1;
+                try std.testing.expectEqual(@as(i64, @intCast(total)), id);
+                if (total == 1) try std.testing.expectEqualStrings("v1", try labels.get(r));
+                if (total == 4500) try std.testing.expectEqualStrings("v4500", try labels.get(r));
+            }
+            chunks += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 4500), total);
+        try std.testing.expectEqual(@as(usize, 3), chunks);
+    }
+
+    // nextRow across > 2 chunks (4500 rows).
+    {
+        var res = try tc.query("SELECT i AS id FROM generate_series(1, 4500) AS t(i)");
+        defer res.deinit();
+
+        var total: usize = 0;
+        while (try res.nextRow(&diag)) |row| {
+            total += 1;
+            try std.testing.expectEqual(@as(i64, @intCast(total)), try row.get(i64, 0));
+        }
+        try std.testing.expectEqual(@as(usize, 4500), total);
+        try std.testing.expect((try res.nextRow(&diag)) == null);
+    }
+
+    // Mixed nextChunk -> nextRow -> fetchChunk: nextChunk marks chunk 0 consumed so nextRow reads chunk 1 row 0.
+    {
+        var res = try tc.query("SELECT i AS id FROM generate_series(1, 5000) AS t(i)");
+        defer res.deinit();
+
+        const cv0 = (try res.nextChunk(&diag)).?;
+        try std.testing.expectEqual(cap, cv0.size());
+        try std.testing.expectEqual(@as(i64, 1), try cv0.get(i64, 0, 0));
+
+        const next_r = (try res.nextRow(&diag)).?;
+        try std.testing.expectEqual(@as(i64, @intCast(cap + 1)), try next_r.get(i64, 0));
+
+        var owned_last = (try res.fetchChunk(&diag)).?;
+        defer owned_last.deinit();
+        try std.testing.expectEqual(@as(usize, 5000 - (2 * cap)), owned_last.size());
+        try std.testing.expectEqual(@as(i64, @intCast(2 * cap + 1)), try owned_last.get(i64, 0, 0));
+        try std.testing.expect((try res.fetchChunk(&diag)) == null);
+    }
+
+    // deinit while current_chunk is active is safe.
+    {
+        var res = try tc.query("SELECT i FROM generate_series(1, 10) AS t(i)");
+        _ = (try res.nextRow(&diag)).?;
+        try std.testing.expect(res.current_chunk != null);
+        res.deinit();
+        try std.testing.expect(res.current_chunk == null);
+        try std.testing.expectEqual(@as(usize, 0), res.row_cursor);
+    }
+
+    // Empty result yields null cleanly for both nextChunk and nextRow.
+    {
+        var res = try tc.query("SELECT 1 WHERE false");
+        defer res.deinit();
+        try std.testing.expect((try res.nextChunk(&diag)) == null);
+        try std.testing.expect((try res.nextRow(&diag)) == null);
+    }
+}
+
+test "Result.nextRow surfaces mid-stream query error into ErrorDetail and clears current_chunk" {
+    var tc = try TestSession.open();
+    defer tc.deinit();
+
+    var stmt: c.duckdb_prepared_statement = null;
+    try std.testing.expect(c.duckdb_prepare(
+        tc.conn,
+        "SELECT (CASE WHEN i = 3000 THEN CAST('boom' AS INTEGER) ELSE i::INTEGER END) FROM generate_series(1, 4000) AS t(i)",
+        &stmt,
+    ) == c.DuckDBSuccess);
+    defer c.duckdb_destroy_prepare(&stmt);
+
+    var raw_res = std.mem.zeroes(c.duckdb_result);
+    try std.testing.expect(c.duckdb_execute_prepared_streaming(stmt, &raw_res) == c.DuckDBSuccess);
+    var res = Result.fromOwnedRaw(raw_res);
+    defer res.deinit();
+
+    var diag: ErrorDetail = .empty;
+    diag.set(.constraint, "stale");
+
+    var saw_err = false;
+    while (true) {
+        const maybe_row = res.nextRow(&diag) catch |e| {
+            try std.testing.expectEqual(error.QueryFailed, e);
+            try std.testing.expect(diag.hasError());
+            try std.testing.expect(diag.slice().len > 0);
+            try std.testing.expect(!std.mem.eql(u8, "stale", diag.slice()));
+            try std.testing.expect(res.current_chunk == null);
+            try std.testing.expectEqual(@as(usize, 0), res.row_cursor);
+            saw_err = true;
+            break;
+        };
+        const row = maybe_row orelse break;
+        _ = try row.get(i32, 0);
+    }
+    try std.testing.expect(saw_err);
 }

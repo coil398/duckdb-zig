@@ -129,30 +129,30 @@ pub fn example(gpa: std.mem.Allocator, metric_cols: usize, total_rows: usize) !v
     // フラッシュ・制約違反エラーは close(&diag) で受け取る
     try app.close(&diag);
 
-    // 2. 1-based パラメータ付き Statement と fetchChunk による読取
+    // 2. 1-based パラメータ付き Statement と fetchChunk / nextChunk / nextRow による読取
     var stmt = try conn.prepare(
         "SELECT row_id, label, m_000 FROM wide_table WHERE row_id >= $1 ORDER BY row_id",
         &diag,
     );
     defer stmt.deinit();
-    try stmt.bindInt64(1, 0);
+    try stmt.bind(1, 0);
 
     var res = try stmt.execute(&diag);
     defer res.deinit();
 
-    while (try res.fetchChunk(&diag)) |chunk_val| {
-        var out = chunk_val;
-        defer out.deinit();
-
-        const c_id = try out.vector(0);
-        const c_label = try out.vector(1);
-        const c_m0 = try out.vector(2);
-        for (0..out.size()) |r| {
-            _ = try c_id.getScalar(i64, r);
-            _ = try c_label.getString(r);
-            _ = try c_m0.getScalar(f64, r);
+    while (try res.nextChunk(&diag)) |out| {
+        const ids = try out.sliceConst(i64, 0);
+        const labels = try out.strings(1);
+        for (0..ids.len) |r| {
+            _ = ids[r];
+            _ = try labels.getOptional(r);
+            _ = try out.get(?f64, 2, r);
         }
     }
+
+    // 3. queryParams / execParams / scalar の簡易ヘルパー（0 引数は query へ委譲し複数文も可）
+    const row_count = try conn.scalar(i64, gpa, "SELECT count(*) FROM wide_table WHERE row_id >= $1", .{0}, &diag);
+    _ = row_count;
 }
 ```
 
@@ -165,11 +165,11 @@ pub fn example(gpa: std.mem.Allocator, metric_cols: usize, total_rows: usize) !v
 - `src/types.zig`: `TypeId` / `LogicalType` / `Value` / `ReturnType` / `StatementType`
 - `src/validity.zig`: `ValidityMask` ビット操作ラッパー
 - `src/vector.zig`: `Vector` 非所有ビュー（不変メタデータ `type_id` / `capacity` のみキャッシュ、厳密な `getScalar` と可逆な拡大型読取 `getScalarWidened`）
-- `src/chunk.zig`: `DataChunk` および共有コンストラクタ（`initFromRawLogicalTypes`）
-- `src/result.zig`: `duckdb_fetch_chunk` ベースの `Result`
-- `src/statement.zig`: 1-based パラメータ対応の `Statement`
+- `src/chunk.zig`: `DataChunk`（型付き読取 `get` / `isNull` / `sliceConst` / `strings` / `view`）、非所有読取ビュー `ChunkView` / `Row` / `StringColumn`、共有コンストラクタ（`initFromRawLogicalTypes`）
+- `src/result.zig`: `duckdb_fetch_chunk` ベースの `Result`（`fetchChunk` / `nextChunk` / `nextRow`）
+- `src/statement.zig`: 1-based パラメータ対応の `Statement`（個別 `bind*`、汎用 `bind`、タプル一括 `bindAll`）
 - `src/appender.zig`: `DataChunk` 一括書込と行ごと書込の両対応 `Appender`
-- `src/database.zig`: `Config` / `Database` / `Connection`
+- `src/database.zig`: `Config` / `Database` / `Connection`（`query` / `exec` / `queryParams` / `execParams` / `scalar` / `tableAppender` / `tableAppenderSlice`）
 - `src/sql.zig`: DDL や `COPY ... TO` 向けの低レベル SQL 字句エスケープおよび C 文字列境界ヘルパー（`writeQuotedLiteral` / `writeQuotedIdentifier` / `quoteLiteral` / `quoteIdentifier` / `dupeZ`、いずれも内部 NUL バイトを拒否）
 
 ## 対応範囲と非対応（Non-Goals）
@@ -177,9 +177,11 @@ pub fn example(gpa: std.mem.Allocator, metric_cols: usize, total_rows: usize) !v
 ### 対応
 
 - `Config` / `Database`（インメモリおよびファイル永続化）/ `Connection`
-- SQL 実行（`Connection.query` / `exec`）と Prepared Statement（`Statement`）
+- SQL 実行（`Connection.query` / `exec` / `queryParams` / `execParams` / `scalar`）と Prepared Statement（`Statement.bind*` / `bind` / `bindAll`）
+- テーブル名スライスから Appender を作成する `Connection.tableAppenderSlice`
 - 基本型: `BOOLEAN`, `TINYINT`〜`BIGINT`, `UTINYINT`〜`UBIGINT`, `FLOAT`, `DOUBLE`, `VARCHAR`, `BLOB`, `NULL`
-- `duckdb_fetch_chunk` によるチャンク単位の結果読取（`Result.fetchChunk`）
+- `duckdb_fetch_chunk` によるチャンク単位の結果読取（`Result.fetchChunk` / `nextChunk` / `nextRow`）
+- `DataChunk` / `ChunkView` / `Row` / `StringColumn` による型付き読取（非 optional 読みでの SQL NULL は `error.NullValue`、スカラーは `getScalarWidened` による可逆拡大）
 - `DataChunk` / `Vector` / `ValidityMask` によるゼロコピー列バッチ書込（`Appender.createDataChunk` / `appendChunk`）と行ごと `Appender`（`beginRow` / `append*` / `endRow`）
 - 厳密型チェックの `Vector.getScalar` に加え、カテゴリを保った可逆な拡大型読取 `Vector.getScalarWidened`（`i8→i16→i32→i64`, `u8→u16→u32→u64`, `f32→f64`。縮小や整数→浮動小数は `error.TypeMismatch`）
 - C 文字列引数（SQL、パス、設定名・値、catalog/schema/table/column 名、`sql.*`）の内部 NUL バイト検査（長さ指定の `bindString` / `appendString` / `bindBlob` / `appendBlob` と `Vector` の文字列・BLOB 書込は内部 NUL を許容）
@@ -215,6 +217,8 @@ pub fn example(gpa: std.mem.Allocator, metric_cols: usize, total_rows: usize) !v
 
 ### 非所有ビューと借用寿命
 
+- `ChunkView` / `Row` / `StringColumn` は親 `DataChunk`（または `Result` が内部保持する `current_chunk`）からの借用ビューです。`ChunkView` は `*const DataChunk` を保持するため、ビュー経由で `reset()` / `deinit()` / `setSize()` を呼ぶことはできません。親 `DataChunk` の `reset()` / `deinit()`、または `Result` の次の `nextChunk()` / チャンク境界をまたぐ `nextRow()` / `fetchChunk()` / `deinit()` で無効になります。
+- `Result.nextChunk()` / `nextRow()` は 0 行チャンクを自動で破棄・スキップします。`nextChunk()` は返却チャンクを消費済みとして記録するため、直後に `nextRow()` を呼ぶと次チャンクの先頭行へ進みます。`fetchChunk()` は既存互換のため 0 行チャンクをスキップせず所有権付きで返します。
 - `Vector` および `ValidityMask` は親 `DataChunk` からの借用ビューです。親 `DataChunk` に対して `reset()` または `deinit()` を呼んだ時点で、取得済みの `Vector` / `sliceMut` / `sliceConst` / `ValidityMask` ポインタは無効になります。
 - `Vector.getString()` / `Vector.getBlob()` の戻り値 `[]const u8` は親 `DataChunk` が所有するバッファ（12 バイト以下のインライン領域またはヒープ領域）への借用スライスです。`reset()` または `deinit()` をまたいで保持する場合はコピーしてください。
 - `Result.columnName()` の戻り値 `[]const u8` は `Result.deinit()` まで有効な借用スライスです。解放しないでください。

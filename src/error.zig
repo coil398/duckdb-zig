@@ -13,6 +13,7 @@ pub const Error = error{
     FlushFailed,
     CloseFailed,
     TypeMismatch,
+    NullValue,
     IndexOutOfBounds,
     ChunkCapacityExceeded,
     InvalidArgument,

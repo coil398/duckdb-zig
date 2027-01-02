@@ -148,6 +148,82 @@ pub const Statement = struct {
         };
     }
 
+    /// Binds a Zig value to the 1-based parameter index.
+    /// Supports `Value`, `null`, `?T`, `bool`, `comptime_int` (i64/u64 range),
+    /// signed/unsigned ints up to 64 bits (including `isize`/`usize`),
+    /// `comptime_float`, floats up to 64 bits, and byte slices/array pointers.
+    pub fn bind(self: *Statement, index_1based: usize, value: anytype) Error!void {
+        const T = @TypeOf(value);
+        if (T == Value) return self.bindValue(index_1based, value);
+        if (T == @TypeOf(null)) return self.bindNull(index_1based);
+
+        switch (@typeInfo(T)) {
+            .optional => {
+                if (value) |unwrapped| {
+                    return self.bind(index_1based, unwrapped);
+                }
+                return self.bindNull(index_1based);
+            },
+            .bool => return self.bindBool(index_1based, value),
+            .comptime_int => {
+                if (value >= std.math.minInt(i64) and value <= std.math.maxInt(i64)) {
+                    return self.bindInt64(index_1based, @as(i64, value));
+                }
+                if (value > std.math.maxInt(i64) and value <= std.math.maxInt(u64)) {
+                    return self.bindUInt64(index_1based, @as(u64, value));
+                }
+                @compileError("comptime_int parameter is out of i64/u64 range");
+            },
+            .int => |int_info| {
+                if (int_info.signedness == .signed) {
+                    if (int_info.bits <= 8) return self.bindInt8(index_1based, @intCast(value));
+                    if (int_info.bits <= 16) return self.bindInt16(index_1based, @intCast(value));
+                    if (int_info.bits <= 32) return self.bindInt32(index_1based, @intCast(value));
+                    if (int_info.bits <= 64) return self.bindInt64(index_1based, @intCast(value));
+                } else {
+                    if (int_info.bits <= 8) return self.bindUInt8(index_1based, @intCast(value));
+                    if (int_info.bits <= 16) return self.bindUInt16(index_1based, @intCast(value));
+                    if (int_info.bits <= 32) return self.bindUInt32(index_1based, @intCast(value));
+                    if (int_info.bits <= 64) return self.bindUInt64(index_1based, @intCast(value));
+                }
+                @compileError("unsupported integer bit width for Statement.bind: " ++ @typeName(T));
+            },
+            .comptime_float => return self.bindFloat64(index_1based, @as(f64, value)),
+            .float => |float_info| {
+                if (float_info.bits <= 32) return self.bindFloat32(index_1based, value);
+                if (float_info.bits <= 64) return self.bindFloat64(index_1based, value);
+                @compileError("unsupported float bit width for Statement.bind: " ++ @typeName(T));
+            },
+            .pointer => {
+                if (comptime isByteSliceOrArrayPtr(T)) {
+                    return self.bindString(index_1based, value[0..]);
+                }
+                @compileError("unsupported pointer type for Statement.bind: " ++ @typeName(T));
+            },
+            else => @compileError("unsupported parameter type for Statement.bind: " ++ @typeName(T)),
+        }
+    }
+
+    /// Binds every element of a tuple sequentially to 1-based parameter indices `1..=params.len`.
+    /// Rejects named structs at compile time and mismatched arity at runtime.
+    pub fn bindAll(self: *Statement, params: anytype) Error!void {
+        const P = @TypeOf(params);
+        const info = @typeInfo(P);
+        if (info != .@"struct" or !info.@"struct".is_tuple) {
+            @compileError("Statement.bindAll expects a tuple, got: " ++ @typeName(P));
+        }
+        if (self.raw == null) return error.InvalidArgument;
+
+        const field_names = info.@"struct".field_names;
+        const expected = self.paramCount();
+        if (field_names.len < expected) return error.InvalidArgument;
+        if (field_names.len > expected) return error.IndexOutOfBounds;
+
+        inline for (field_names, 0..) |name, i| {
+            try self.bind(i + 1, @field(params, name));
+        }
+    }
+
     pub fn execute(self: *Statement, diag: ?*ErrorDetail) Error!Result {
         const ptr = self.raw orelse {
             ErrorDetail.setFallback(diag, .invalid, null, "statement handle is closed");
@@ -203,6 +279,20 @@ pub const Statement = struct {
 
     inline fn checkBind(state: c.duckdb_state) Error!void {
         if (state == c.DuckDBError) return error.BindFailed;
+    }
+
+    fn isByteSliceOrArrayPtr(comptime T: type) bool {
+        const info = @typeInfo(T);
+        if (info != .pointer) return false;
+        const ptr_info = info.pointer;
+        return switch (ptr_info.size) {
+            .slice => ptr_info.child == u8,
+            .one => switch (@typeInfo(ptr_info.child)) {
+                .array => |arr_info| arr_info.child == u8,
+                else => false,
+            },
+            else => false,
+        };
     }
 };
 
@@ -410,4 +500,80 @@ test "Statement deinit is idempotent and guards post-deinit calls" {
     try std.testing.expectError(error.InvalidArgument, stmt.bindInt32(1, 7));
     try std.testing.expectError(error.InvalidArgument, stmt.execute(null));
     try std.testing.expectError(error.InvalidArgument, stmt.exec(null));
+    try std.testing.expectError(error.InvalidArgument, stmt.bind(1, 7));
+    try std.testing.expectError(error.InvalidArgument, stmt.bindAll(.{7}));
+}
+
+test "Statement.bind and bindAll support ergonomic types, arity checks, and closed handle" {
+    var tc = try TestSession.open();
+    defer tc.deinit();
+
+    var diag: ErrorDetail = .empty;
+    var stmt = try initRaw(
+        tc.conn,
+        "SELECT $1::UBIGINT, $2::BIGINT, $3::UBIGINT, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR, $7::BLOB, $8::INTEGER, $9::INTEGER, $10::DOUBLE, $11::BOOLEAN",
+        &diag,
+    );
+    defer stmt.deinit();
+
+    var mut_buf = [_]u8{ 'm', 'u', 't' };
+    const mut_slice: []u8 = &mut_buf;
+    const const_slice: []const u8 = "const";
+    var arr_buf = [_]u8{ 'a', 'r', 'r' };
+    const u_val: usize = 42;
+    const i_val: isize = -99;
+    const big_comptime = @as(comptime_int, std.math.maxInt(i64)) + 1;
+    const opt_some: ?i32 = 123;
+    const opt_none: ?i32 = null;
+    const blob_val: Value = .{ .blob = "\x00\x01\xfe\xff" };
+
+    // Arity mismatch checks.
+    try std.testing.expectError(error.InvalidArgument, stmt.bindAll(.{u_val}));
+    try std.testing.expectError(
+        error.IndexOutOfBounds,
+        stmt.bindAll(.{ u_val, i_val, big_comptime, mut_slice, const_slice, &arr_buf, blob_val, null, opt_none, 1.5, true, 0 }),
+    );
+
+    try stmt.bindAll(.{
+        u_val,
+        i_val,
+        big_comptime,
+        mut_slice,
+        const_slice,
+        &arr_buf,
+        blob_val,
+        null,
+        opt_some,
+        2.5,
+        true,
+    });
+
+    var res = try stmt.execute(&diag);
+    defer res.deinit();
+    const row = (try res.nextRow(&diag)).?;
+    try std.testing.expectEqual(@as(u64, 42), try row.get(u64, 0));
+    try std.testing.expectEqual(@as(i64, -99), try row.get(i64, 1));
+    try std.testing.expectEqual(@as(u64, @as(u64, std.math.maxInt(i64)) + 1), try row.get(u64, 2));
+    try std.testing.expectEqualStrings("mut", try row.get([]const u8, 3));
+    try std.testing.expectEqualStrings("const", try row.get([]const u8, 4));
+    try std.testing.expectEqualStrings("arr", try row.get([]const u8, 5));
+    try std.testing.expectEqualSlices(u8, "\x00\x01\xfe\xff", (try row.get(Value, 6)).blob);
+    try std.testing.expect(try row.isNull(7));
+    try std.testing.expectEqual(@as(i32, 123), try row.get(i32, 8));
+    try std.testing.expectEqual(@as(f64, 2.5), try row.get(f64, 9));
+    try std.testing.expectEqual(true, try row.get(bool, 10));
+
+    // Sentinel-terminated slice and array literal plus opt_none.
+    var s2 = try initRaw(tc.conn, "SELECT $1::VARCHAR, $2::VARCHAR, $3::INTEGER, $4::FLOAT", &diag);
+    defer s2.deinit();
+    const z_slice: [:0]const u8 = "hello_z";
+    var z_mut = [_:0]u8{ 'z', 'm' };
+    try s2.bindAll(.{ z_slice, z_mut[0..], opt_none, @as(f32, 1.25) });
+    var r2 = try s2.execute(&diag);
+    defer r2.deinit();
+    const row2 = (try r2.nextRow(&diag)).?;
+    try std.testing.expectEqualStrings("hello_z", try row2.get([]const u8, 0));
+    try std.testing.expectEqualStrings("zm", try row2.get([]const u8, 1));
+    try std.testing.expect(try row2.isNull(2));
+    try std.testing.expectEqual(@as(f32, 1.25), try row2.get(f32, 3));
 }
