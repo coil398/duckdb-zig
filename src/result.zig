@@ -20,9 +20,30 @@ pub const Result = struct {
     raw: ?c.duckdb_result,
     current_chunk: ?DataChunk = null,
     row_cursor: usize = 0,
+    col_count: usize = 0,
+    chunk_size: usize = 0,
+    inline_types: [chunk_mod.inline_type_cache_len]TypeId = @splat(.invalid),
+    inline_vectors: [chunk_mod.inline_type_cache_len]c.duckdb_vector = @splat(null),
+    cached_cols: usize = 0,
 
     pub fn fromOwnedRaw(raw: c.duckdb_result) Result {
-        return .{ .raw = raw };
+        var r = raw;
+        const col_count: usize = @intCast(c.duckdb_column_count(&r));
+        var inline_types: [chunk_mod.inline_type_cache_len]TypeId = @splat(.invalid);
+        const max_cached = @min(col_count, chunk_mod.inline_type_cache_len);
+        var cached_cols: usize = 0;
+        for (0..max_cached) |i| {
+            const tid = TypeId.fromRaw(c.duckdb_column_type(&r, i));
+            if (tid == .invalid) break;
+            inline_types[i] = tid;
+            cached_cols += 1;
+        }
+        return .{
+            .raw = r,
+            .col_count = col_count,
+            .inline_types = inline_types,
+            .cached_cols = cached_cols,
+        };
     }
 
     pub fn deinit(self: *Result) void {
@@ -31,11 +52,13 @@ pub const Result = struct {
             c.duckdb_destroy_result(raw);
             self.raw = null;
         }
+        self.col_count = 0;
+        self.cached_cols = 0;
+        self.chunk_size = 0;
     }
 
     pub fn columnCount(self: *Result) usize {
-        const raw = if (self.raw) |*r| r else return 0;
-        return @intCast(c.duckdb_column_count(raw));
+        return self.col_count;
     }
 
     /// Returns a borrowed slice valid until `deinit()`. Never free the returned bytes.
@@ -93,9 +116,14 @@ pub const Result = struct {
     /// advancing), `fetchChunk`, or `deinit` call.
     pub fn nextChunk(self: *Result, diag: ?*ErrorDetail) Error!?ChunkView {
         if (!try self.loadNextNonEmptyChunk(diag)) return null;
-        const n = self.current_chunk.?.size();
+        const n = self.chunk_size;
         self.row_cursor = n;
-        return .{ .chunk = &self.current_chunk.?, .row_count = n };
+        return .{
+            .chunk = &self.current_chunk.?,
+            .row_count = n,
+            .col_vectors = self.inline_vectors[0..self.cached_cols],
+            .col_types = self.inline_types[0..self.cached_cols],
+        };
     }
 
     /// Advances to the next row across chunks and returns a borrowed `Row`,
@@ -103,14 +131,19 @@ pub const Result = struct {
     /// The returned row is invalidated by the next `nextRow` (when it crosses
     /// a chunk boundary), `nextChunk`, `fetchChunk`, or `deinit` call.
     pub fn nextRow(self: *Result, diag: ?*ErrorDetail) Error!?Row {
-        if (self.current_chunk == null or self.row_cursor >= self.current_chunk.?.size()) {
+        if (self.row_cursor >= self.chunk_size) {
             if (!try self.loadNextNonEmptyChunk(diag)) return null;
         }
-        const n = self.current_chunk.?.size();
+        const n = self.chunk_size;
         const r = self.row_cursor;
         self.row_cursor = r + 1;
         return .{
-            .chunk = .{ .chunk = &self.current_chunk.?, .row_count = n },
+            .chunk = .{
+                .chunk = &self.current_chunk.?,
+                .row_count = n,
+                .col_vectors = self.inline_vectors[0..self.cached_cols],
+                .col_types = self.inline_types[0..self.cached_cols],
+            },
             .row_idx = r,
         };
     }
@@ -120,7 +153,9 @@ pub const Result = struct {
             chunk.deinit();
             self.current_chunk = null;
         }
+        self.chunk_size = 0;
         self.row_cursor = 0;
+        @memset(self.inline_vectors[0..self.cached_cols], null);
     }
 
     fn fetchChunkRaw(self: *Result, diag: ?*ErrorDetail) Error!?DataChunk {
@@ -149,11 +184,22 @@ pub const Result = struct {
         self.clearCurrentChunk();
         while (try self.fetchChunkRaw(diag)) |chunk_val| {
             var chunk = chunk_val;
-            if (chunk.size() == 0) {
+            const n = chunk.size();
+            if (n == 0) {
                 chunk.deinit();
                 continue;
             }
+            const raw_chunk = chunk.raw.?;
+            for (0..self.cached_cols) |i| {
+                const raw_vec = c.duckdb_data_chunk_get_vector(raw_chunk, i);
+                if (raw_vec == null) {
+                    @memset(self.inline_vectors[0..self.cached_cols], null);
+                    break;
+                }
+                self.inline_vectors[i] = raw_vec;
+            }
             self.current_chunk = chunk;
+            self.chunk_size = n;
             self.row_cursor = 0;
             return true;
         }
@@ -380,4 +426,109 @@ test "Result.nextRow surfaces mid-stream query error into ErrorDetail and clears
         _ = try row.get(i32, 0);
     }
     try std.testing.expect(saw_err);
+}
+
+test "Result wide 70-column query exercises cached and fallback paths" {
+    var tc = try TestSession.open();
+    defer tc.deinit();
+
+    const num_cols: usize = 70;
+    var sql_buf: [8192]u8 = undefined;
+    var pos: usize = 0;
+    const prefix = "SELECT ";
+    @memcpy(sql_buf[pos .. pos + prefix.len], prefix);
+    pos += prefix.len;
+
+    for (0..num_cols) |i| {
+        if (i > 0) {
+            sql_buf[pos] = ',';
+            sql_buf[pos + 1] = ' ';
+            pos += 2;
+        }
+        const expr = switch (i) {
+            0 => try std.mem.print(sql_buf[pos..], "CASE WHEN r = 2 THEN NULL ELSE r END AS c0", .{}),
+            63 => try std.mem.print(sql_buf[pos..], "CASE WHEN r = 1 THEN NULL ELSE 's' || r::VARCHAR END AS c63", .{}),
+            64 => try std.mem.print(sql_buf[pos..], "CASE WHEN r = 2 THEN NULL ELSE (r + 64)::BIGINT END AS c64", .{}),
+            69 => try std.mem.print(sql_buf[pos..], "CASE WHEN r = 1 THEN NULL ELSE 'w' || r::VARCHAR END AS c69", .{}),
+            else => try std.mem.print(sql_buf[pos..], "(r + {d})::BIGINT AS c{d}", .{ i, i }),
+        };
+        pos += expr.len;
+    }
+    const suffix = " FROM generate_series(1, 3) AS t(r) ORDER BY r";
+    @memcpy(sql_buf[pos .. pos + suffix.len], suffix);
+    pos += suffix.len;
+    sql_buf[pos] = 0;
+    const sql: [:0]const u8 = sql_buf[0..pos :0];
+
+    var diag: ErrorDetail = .empty;
+
+    // Exercise nextRow() across cached (col < 64) and fallback (col >= 64) columns.
+    {
+        var res = try tc.query(sql);
+        defer res.deinit();
+
+        try std.testing.expectEqual(num_cols, res.columnCount());
+        try std.testing.expectEqual(chunk_mod.inline_type_cache_len, res.cached_cols);
+
+        var row_num: i64 = 0;
+        while (try res.nextRow(&diag)) |row| {
+            row_num += 1;
+            try std.testing.expectEqual(num_cols, row.columnCount());
+
+            if (row_num == 2) {
+                try std.testing.expect(try row.isNull(0));
+                try std.testing.expectError(error.NullValue, row.get(i64, 0));
+                try std.testing.expectEqual(@as(?i64, null), try row.get(?i64, 0));
+                try std.testing.expect(try row.isNull(64));
+                try std.testing.expectError(error.NullValue, row.get(i64, 64));
+                try std.testing.expectEqual(@as(?i64, null), try row.get(?i64, 64));
+            } else {
+                try std.testing.expect(!(try row.isNull(0)));
+                try std.testing.expectEqual(row_num, try row.get(i64, 0));
+                try std.testing.expect(!(try row.isNull(64)));
+                try std.testing.expectEqual(row_num + 64, try row.get(i64, 64));
+            }
+
+            if (row_num == 1) {
+                try std.testing.expect(try row.isNull(63));
+                try std.testing.expectError(error.NullValue, row.get([]const u8, 63));
+                try std.testing.expect(try row.isNull(69));
+                try std.testing.expectError(error.NullValue, row.get([]const u8, 69));
+            } else {
+                const expected_s = if (row_num == 2) "s2" else "s3";
+                const expected_w = if (row_num == 2) "w2" else "w3";
+                try std.testing.expect(!(try row.isNull(63)));
+                try std.testing.expectEqualStrings(expected_s, try row.get([]const u8, 63));
+                try std.testing.expect(!(try row.isNull(69)));
+                try std.testing.expectEqualStrings(expected_w, try row.get([]const u8, 69));
+            }
+
+            try std.testing.expectEqual(row_num + 10, try row.get(i64, 10));
+            try std.testing.expectEqual(row_num + 65, try row.get(i64, 65));
+            try std.testing.expectError(error.IndexOutOfBounds, row.get(i64, num_cols));
+            try std.testing.expectError(error.IndexOutOfBounds, row.isNull(num_cols));
+        }
+        try std.testing.expectEqual(@as(i64, 3), row_num);
+    }
+
+    // Exercise nextChunk() across cached and fallback columns including bounds checks.
+    {
+        var res = try tc.query(sql);
+        defer res.deinit();
+
+        const cv = (try res.nextChunk(&diag)).?;
+        try std.testing.expectEqual(num_cols, cv.columnCount());
+        try std.testing.expectEqual(@as(usize, 3), cv.size());
+        try std.testing.expectEqual(@as(i64, 1), try cv.get(i64, 0, 0));
+        try std.testing.expect(try cv.isNull(0, 1));
+        try std.testing.expect(try cv.isNull(63, 0));
+        try std.testing.expectEqualStrings("s3", try cv.get([]const u8, 63, 2));
+        try std.testing.expect(try cv.isNull(64, 1));
+        try std.testing.expectEqual(@as(i64, 67), try cv.get(i64, 64, 2));
+        try std.testing.expect(try cv.isNull(69, 0));
+        try std.testing.expectEqualStrings("w2", try cv.get([]const u8, 69, 1));
+        try std.testing.expectError(error.IndexOutOfBounds, cv.get(i64, num_cols, 0));
+        try std.testing.expectError(error.IndexOutOfBounds, cv.isNull(num_cols, 0));
+        try std.testing.expect((try res.nextChunk(&diag)) == null);
+    }
 }

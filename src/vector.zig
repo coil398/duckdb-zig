@@ -27,6 +27,14 @@ pub const Vector = struct {
         };
     }
 
+    pub inline fn fromRawTyped(raw: c.duckdb_vector, type_id: TypeId, capacity: usize) Vector {
+        return .{
+            .raw = raw,
+            .type_id = type_id,
+            .capacity = capacity,
+        };
+    }
+
     pub inline fn typeId(self: Vector) TypeId {
         return self.type_id;
     }
@@ -37,11 +45,11 @@ pub const Vector = struct {
         return LogicalType.fromOwnedRaw(lt);
     }
 
-    pub fn rawData(self: Vector) [*]u8 {
+    pub inline fn rawData(self: Vector) [*]u8 {
         return @ptrCast(c.duckdb_vector_get_data(self.raw).?);
     }
 
-    pub fn rawValidity(self: Vector) ?[*]u64 {
+    pub inline fn rawValidity(self: Vector) ?[*]u64 {
         return c.duckdb_vector_get_validity(self.raw);
     }
 

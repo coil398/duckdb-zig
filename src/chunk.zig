@@ -7,19 +7,30 @@ const TypeId = types.TypeId;
 const LogicalType = types.LogicalType;
 const Value = types.Value;
 const Vector = @import("vector.zig").Vector;
+const ValidityMask = @import("validity.zig").ValidityMask;
+
+/// Number of leading columns whose `TypeId` (and, on `ChunkView`, raw vector handle)
+/// are cached inline without allocating.
+pub const inline_type_cache_len: usize = 64;
 
 /// Creates a `DataChunk` from raw `duckdb_logical_type` handles without taking ownership.
 /// Rejects empty schemas as well as `.invalid` and `.any` column types.
 pub fn initFromRawLogicalTypes(raw_types: []const c.duckdb_logical_type) Error!DataChunk {
     if (raw_types.len == 0) return error.InvalidArgument;
-    for (raw_types) |lt| {
+    var inline_types: [inline_type_cache_len]TypeId = @splat(.invalid);
+    for (raw_types, 0..) |lt, i| {
         if (lt == null) return error.InvalidArgument;
         const tid = TypeId.fromRaw(c.duckdb_get_type_id(lt));
         if (tid == .invalid or tid == .any) return error.InvalidArgument;
+        if (i < inline_type_cache_len) inline_types[i] = tid;
     }
     const raw_chunk = c.duckdb_create_data_chunk(@constCast(raw_types.ptr), raw_types.len);
     if (raw_chunk == null) return error.OutOfMemory;
-    return .{ .raw = raw_chunk };
+    return .{
+        .raw = raw_chunk,
+        .col_count = raw_types.len,
+        .inline_types = inline_types,
+    };
 }
 
 /// Borrowed typed view over a `VARCHAR` column vector inside a `DataChunk`.
@@ -46,6 +57,8 @@ pub const StringColumn = struct {
 pub const ChunkView = struct {
     chunk: *const DataChunk,
     row_count: usize,
+    col_vectors: []const c.duckdb_vector = &.{},
+    col_types: []const TypeId = &.{},
 
     pub fn size(self: ChunkView) usize {
         return self.row_count;
@@ -56,27 +69,47 @@ pub const ChunkView = struct {
     }
 
     pub fn vector(self: ChunkView, col_idx: usize) Error!Vector {
+        if (col_idx < self.col_vectors.len and col_idx < self.col_types.len) {
+            if (self.chunk.raw == null) return error.InvalidArgument;
+            const raw_vec = self.col_vectors[col_idx];
+            const tid = self.col_types[col_idx];
+            if (raw_vec != null and tid != .invalid) {
+                return Vector.fromRawTyped(raw_vec, tid, DataChunk.vectorSize());
+            }
+        }
         return self.chunk.vector(col_idx);
     }
 
     pub fn get(self: ChunkView, comptime T: type, col_idx: usize, row_idx: usize) Error!T {
-        const vec = try self.chunk.vector(col_idx);
+        const vec = try self.vector(col_idx);
         if (row_idx >= self.row_count) return error.IndexOutOfBounds;
         return readVectorCell(T, vec, row_idx);
     }
 
     pub fn isNull(self: ChunkView, col_idx: usize, row_idx: usize) Error!bool {
-        const vec = try self.chunk.vector(col_idx);
+        const r = self.chunk.raw orelse return error.InvalidArgument;
+        if (col_idx < self.col_vectors.len) {
+            if (row_idx >= self.row_count) return error.IndexOutOfBounds;
+            const raw_vec = self.col_vectors[col_idx];
+            if (raw_vec != null) {
+                const words = c.duckdb_vector_get_validity(raw_vec) orelse return false;
+                return !(ValidityMask{ .words = words }).isValid(row_idx);
+            }
+        }
+        if (col_idx >= self.chunk.col_count) return error.IndexOutOfBounds;
         if (row_idx >= self.row_count) return error.IndexOutOfBounds;
-        return !vec.isValid(row_idx);
+        const raw_vec = c.duckdb_data_chunk_get_vector(r, col_idx);
+        if (raw_vec == null) return error.InvalidArgument;
+        const words = c.duckdb_vector_get_validity(raw_vec) orelse return false;
+        return !(ValidityMask{ .words = words }).isValid(row_idx);
     }
 
     pub fn sliceConst(self: ChunkView, comptime T: type, col_idx: usize) Error![]const T {
-        return (try self.chunk.vector(col_idx)).sliceConst(T, self.row_count);
+        return (try self.vector(col_idx)).sliceConst(T, self.row_count);
     }
 
     pub fn strings(self: ChunkView, col_idx: usize) Error!StringColumn {
-        const vec = try self.chunk.vector(col_idx);
+        const vec = try self.vector(col_idx);
         if (vec.typeId() != .varchar) return error.TypeMismatch;
         return .{ .vec = vec, .row_count = self.row_count };
     }
@@ -132,6 +165,8 @@ fn readVectorCell(comptime T: type, vec: Vector, row_idx: usize) Error!T {
 /// Owning wrapper over `duckdb_data_chunk`.
 pub const DataChunk = struct {
     raw: ?c.duckdb_data_chunk,
+    col_count: usize = 0,
+    inline_types: [inline_type_cache_len]TypeId = @splat(.invalid),
 
     pub fn vectorSize() usize {
         return c_internal.vectorSize();
@@ -173,7 +208,10 @@ pub const DataChunk = struct {
     }
 
     pub fn fromOwnedRaw(raw: c.duckdb_data_chunk) DataChunk {
-        return .{ .raw = raw };
+        return .{
+            .raw = raw,
+            .col_count = @intCast(c.duckdb_data_chunk_get_column_count(raw)),
+        };
     }
 
     pub fn deinit(self: *DataChunk) void {
@@ -181,6 +219,8 @@ pub const DataChunk = struct {
             c.duckdb_destroy_data_chunk(ptr);
             self.raw = null;
         }
+        self.col_count = 0;
+        @memset(&self.inline_types, .invalid);
     }
 
     pub fn reset(self: *DataChunk) void {
@@ -188,8 +228,7 @@ pub const DataChunk = struct {
     }
 
     pub fn columnCount(self: *const DataChunk) usize {
-        const r = self.raw orelse return 0;
-        return @intCast(c.duckdb_data_chunk_get_column_count(r));
+        return self.col_count;
     }
 
     pub fn size(self: *const DataChunk) usize {
@@ -210,9 +249,12 @@ pub const DataChunk = struct {
 
     pub fn vector(self: *const DataChunk, col_idx: usize) Error!Vector {
         const r = self.raw orelse return error.InvalidArgument;
-        if (col_idx >= self.columnCount()) return error.IndexOutOfBounds;
+        if (col_idx >= self.col_count) return error.IndexOutOfBounds;
         const raw_vec = c.duckdb_data_chunk_get_vector(r, col_idx);
         if (raw_vec == null) return error.InvalidArgument;
+        if (col_idx < inline_type_cache_len and self.inline_types[col_idx] != .invalid) {
+            return Vector.fromRawTyped(raw_vec, self.inline_types[col_idx], vectorSize());
+        }
         return Vector.fromRaw(raw_vec, vectorSize());
     }
 
@@ -225,7 +267,13 @@ pub const DataChunk = struct {
     }
 
     pub fn isNull(self: *const DataChunk, col_idx: usize, row_idx: usize) Error!bool {
-        return self.view().isNull(col_idx, row_idx);
+        const r = self.raw orelse return error.InvalidArgument;
+        if (col_idx >= self.col_count) return error.IndexOutOfBounds;
+        if (row_idx >= self.size()) return error.IndexOutOfBounds;
+        const raw_vec = c.duckdb_data_chunk_get_vector(r, col_idx);
+        if (raw_vec == null) return error.InvalidArgument;
+        const words = c.duckdb_vector_get_validity(raw_vec) orelse return false;
+        return !(ValidityMask{ .words = words }).isValid(row_idx);
     }
 
     pub fn sliceConst(self: *const DataChunk, comptime T: type, col_idx: usize) Error![]const T {
